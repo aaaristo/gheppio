@@ -102,8 +102,9 @@ impl Search {
                 if let Some(n) = wait(&s.dir, &mut missing, searcher.total_num_tokens(t.field()))? { tokens.insert(t.field(), n); }
             }
             // ask for every term's matches now; left to itself, a run stops at the first missing one
-            for t in &terms { wait(&s.dir, &mut missing, prefetch(searcher, t, positions))?; }
-            if found.len() < terms.len() || terms.iter().any(|t| !tokens.contains_key(&t.field())) { continue; }
+            let mut fetched = true;
+            for t in &terms { fetched &= wait(&s.dir, &mut missing, prefetch(searcher, t, positions))?.is_some(); }
+            if !fetched || found.len() < terms.len() || terms.iter().any(|t| !tokens.contains_key(&t.field())) { continue; }
             for (t, n) in found { *self.stats.freqs.entry(t).or_default() += n; }
             for (f, n) in tokens { *self.stats.tokens.entry(f).or_default() += n; }
             self.stats.docs += searcher.num_docs();

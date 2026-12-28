@@ -66,7 +66,13 @@ pub fn pack(index: &Index, ram: &RamDirectory) -> Res<Vec<OwnedBytes>> {
     let mut dir = PackDirectory::new(parse_files(&toc)?, meta.clone().into_bytes(), data_len);
     dir.whole = Some(Arc::new(pieces.clone()));
     dir.cache.lock().unwrap().trace = Some(BTreeSet::new());
-    crate::search::open(&dir)?;
+    let searcher = crate::search::open(&dir)?;
+    // the start of every field's index, and the whole word dictionary: looking up words is most of
+    // the rounds of a cold search otherwise
+    for r in searcher.segment_readers() {
+        for (field, e) in searcher.schema().fields() { if e.is_indexed() { r.inverted_index(field)?; } }
+    }
+    for (p, r) in dir.files.iter() { if p.extension().is_some_and(|e| e == "term") { dir.read(r.clone())?; } }
     let hot = dir.cache.lock().unwrap().trace.take().unwrap();
 
     let mut footer = vec![];
@@ -154,6 +160,12 @@ impl PackDirectory {
             }
         }
         out
+    }
+
+    /// Which of the segment's files a range touches, with each file's size (to explain reads).
+    pub fn files_in(&self, r: &Range<usize>) -> Vec<(String, usize)> {
+        self.files.iter().filter(|(_, f)| f.start < r.end && r.start < f.end)
+            .map(|(p, f)| (p.extension().unwrap_or_default().to_string_lossy().into(), f.len())).collect()
     }
 
     /// Bytes of the blocks in memory.

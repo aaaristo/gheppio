@@ -91,7 +91,8 @@ the size of its file and footer. At about 200 bytes per segment, it has room for
 more segments than a search should ever open.
 
 **One file per segment.** Tantivy writes several files per segment. We pack them into one, with a
-footer that says where each part is, plus the small parts every search needs. The
+footer that says where each part is, plus the parts every search needs: the word
+dictionary and the start of each field's index. In step 0 this halved the rounds of a cold search. The
 manifest stores the footer's length, so `get_last` fetches exactly the footer in one request.
 
 ## 5. Adding documents
@@ -292,9 +293,10 @@ If only merging fails, lower the segment size cap. If only check 4 is too slow, 
 cache (section 15).
 
 **Result so far (2026-12-28):** all four work with unpatched Tantivy 0.27 in Cloudflare's local
-runtime; see [`experiments/tantivy-wasm`](experiments/tantivy-wasm/README.md). On Cloudflare itself,
-a cold search of 8 small segments took 0.4 to 0.6 s, about 75 ms per round. The free plan's limits
-are too low for indexing. Still open: 16 MB segments and 64-segment searches on the paid plan.
+runtime; see [`experiments/tantivy-wasm`](experiments/tantivy-wasm/README.md). On Cloudflare itself
+(paid plan) results match too, and building and merging 16 MB segments fits. Cold searches are the
+problem: 0.5 to 1.9 s for 8 segments of 15 MB, but 2.6 to 12 s for 64, using more than 128 MB. Warm ones
+take 0.1 to 0.2 s, up to 1.2 s for phrases. **Still to decide:** how to search 1 GB on Cloudflare.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 
@@ -308,7 +310,8 @@ are too low for indexing. Still open: 16 MB segments and 64-segment searches on 
 | Tantivy doesn't officially support WebAssembly (#541 is still open), so an upgrade could break it | It works unpatched in step 0. Pin the version and run the Worker tests on every upgrade |
 | Too slow because of many storage requests | One file per segment, cached footers, fewer segments |
 | Still too slow on Cloudflare, where memory is small | Keep the block cache in a Durable Object's SQLite, so it survives between requests. Needs an addition to Rondine; doesn't help with the 128 MB limit or WebAssembly |
-| Cloudflare's free plan can't index | Require the paid Workers plan, and say so in the documentation |
+| Cold searches of large indexes are too slow on Cloudflare: 6 connections and 128 MB per Worker | Not decided. Split a search over several Workers, each with its own connections; or a Durable Object cache; or a smaller size target there |
+| A plain Worker on Cloudflare's free plan can't index | Ask for the paid plan. Indexing in a Durable Object may work on the free one (not tried) |
 | Many tiny segments from frequent small writes | Index waiting batches together; merge early |
 | Tantivy changes its file format | Pin the version; store it in the manifest; test upgrades |
 | Storage request charges exceed the savings on busy indexes | Measure; publish the point where a server is cheaper |

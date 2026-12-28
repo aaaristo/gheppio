@@ -1,9 +1,8 @@
 # Step 0: Tantivy in a Cloudflare Worker
 
 Throwaway code that answers the step 0 checks of [`DESIGN.md`](../../DESIGN.md). Run on 2026-12-28
-with unpatched Tantivy 0.27.0, on a Mac, in Cloudflare's local runtime (wrangler 4.170.0), and in part
-on Cloudflare itself with the **free** Workers plan. The paid plan's limits, and segments near 16 MB
-on Cloudflare, are untested.
+with unpatched Tantivy 0.27.0, on a Mac, in Cloudflare's local runtime (wrangler 4.170.0), and on
+Cloudflare itself.
 
 | Check | Result |
 |---|---|
@@ -28,25 +27,37 @@ score is identical. In the Worker the order is the same, but one query's scores 
 - **Requests, not computing, decide the speed.** Locally, a warm search of 64 segments takes 4 to 18
   ms. Merging 64 segments into 8 cuts requests from 126-215 to 25-79.
 
+## On Cloudflare, paid plan
+
+Run on 2026-12-28 from one location. Nine queries, cold and warm, on 64 small segments and merged into
+8: same hits and order as plain native Tantivy, with one query's scores differing in the last digit.
+
+**Indexing is fine.** 30,000 documents (15 MB) take 11 to 21 s including upload and 81 MB of
+WebAssembly memory. Merges worked at every size tried: 16 MB in 3.3 s, 28 MB in 6.1 s with 98 MB.
+
+**Cold searches depend on the number of segments.** Segments of 15 MB; medians of five, seen by the
+client, of which about 70 to 110 ms is the network. For 64 segments, 8 different ones were copied.
+
+| Segments (total) | Cold, first version | Cold, dictionary in the footer | Warm |
+|---|---|---|---|
+| 1 (15 MB) | 0.4-0.8 s | 0.2-0.9 s | 0.05-0.3 s |
+| 8 (120 MB) | 0.8-2.1 s | 0.5-1.9 s | 0.06-0.2 s |
+| 32 (490 MB) | 2.3-6.6 s | 1.1-6.1 s | 0.08-0.6 s |
+| 64 (980 MB) | 4.5-21 s | 2.6-12 s | 0.08-1.2 s |
+
+- The first version looked words up in three rounds of small reads. Keeping the whole dictionary (about
+  540 KB of 15 MB) and the start of each field's index in the footer cut 7-9 rounds to 3-4, and
+  requests on 64 segments from 288-794 to 88-418. Phrases gain least: they read many positions.
+- Requests are the limit: a Worker has 6 connections, so 330 requests are 55 or more steps in a row.
+- **64 segments don't fit in memory.** One search holds up to 112 MB of blocks, and WebAssembly memory
+  reached 147-152 MB, over the documented 128 MB. Cloudflare didn't stop it, but may.
+
 ## On Cloudflare, free plan
 
-Segments of 1,000 documents (1 MB) in R2, three tries each, one location. Times are medians measured
-inside the Worker. Results were not compared with plain Tantivy here.
-
-| Segments | Cold search | Requests |
-|---|---|---|
-| 1 | 149-228 ms | 2-3 |
-| 4 | 271-381 ms | 10-14 |
-| 8 | 383-641 ms | 19-27 |
-| 16 | 901 ms, 1 success in 9 tries | 53 |
-| 32 | always refused | |
-
-- One round costs roughly 75 ms. Warm searches need no rounds, but were timed only from the client
-  (61-746 ms, including the network), because a Worker's clock stands still while it computes.
-- **The free plan is too small.** Building 5,000 documents always exceeded the resource limits, 1,000
-  documents often did (62 failed tries for 32 successes), and three of four merges did. The failures
-  at 16 and 32 segments may partly be throttling after earlier ones.
-- The Worker started in 11 ms.
+A plain Worker is too limited: 10 ms of CPU and 50 storage requests per request. Building 5,000
+documents was always refused and 1,000 often. Searching up to 8 segments of 1 MB worked (0.4-0.6 s
+cold); 16 needed 53 requests and was almost always refused. Durable Objects, whose documented CPU
+limit is 30 s, were not tried.
 
 ## Peak WebAssembly memory (MB), locally
 
@@ -74,7 +85,7 @@ node memory.mjs 10000 4
 ```
 
 On Cloudflare: create the R2 bucket named in `wrangler.jsonc`, `npx wrangler deploy --secrets-file FILE`
-with a `SECRET=...` line, then `node cloud.mjs URL 32 1000 expected.json`. On the paid plan, add
-`"limits": { "cpu_ms": 120000 }`. Delete the Worker and the bucket afterwards. If Wrangler reports
+with a `SECRET=...` line, then `compare.mjs` with its URL, and `node big.mjs URL` for
+segments of 15 MB. On the free plan, remove `limits` from `wrangler.jsonc` and use `cloud.mjs`. Delete the Worker and the bucket afterwards. If Wrangler reports
 `fetch failed` on a slow connection, set
 `NODE_OPTIONS=--network-family-autoselection-attempt-timeout=3000`.

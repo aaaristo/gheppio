@@ -22,6 +22,10 @@ export default {
           for await (const c of o.body) m.chunk(c);
         }
         out = await put(env, p("key"), m.run());
+      } else if (url.pathname === "/copy") {
+        const o = await env.BUCKET.get(p("from"));
+        await env.BUCKET.put(p("key"), o.body);
+        out = { key: p("key"), size: o.size };
       } else if (url.pathname === "/clear") {
         const l = await env.BUCKET.list({ limit: 1000 });
         if (l.objects.length) await env.BUCKET.delete(l.objects.map((o) => o.key));

@@ -6,9 +6,10 @@ use std::time::Duration;
 use rondine::prelude::*;
 use rondine::ErrorKind;
 
-use crate::engine::{self, Document};
+use crate::engine::{self, Document, IndexSchema, PackDirectory};
 use crate::model::*;
-use crate::step;
+use crate::searching::fetch_all;
+use crate::{step, upkeep};
 
 /// Most bytes of waiting batches that go into one segment (to measure). A single larger batch is
 /// taken alone.
@@ -18,18 +19,22 @@ const MAX_RUN_BATCHES: usize = 100;
 const TRIES_TOGETHER: u32 = 3;
 /// After this many it is set aside.
 const MAX_TRIES: u32 = 6;
+/// Tries that begin sooner after the last one aren't counted. Several handlers often start on the
+/// same batch at once, which says nothing about the batch.
+const TRY_SPACING: Duration = Duration::from_secs(30);
+/// Segments looked through at the same time for documents that are replaced.
+const PARALLEL_SEGMENTS: usize = 4;
 
-/// Whether a conditional write failed because someone else was faster.
-pub fn lost_race(e: &Error) -> bool {
-    matches!(e.kind(), ErrorKind::Conflict | ErrorKind::PreconditionFailed)
-}
-
-/// Stores a batch and gives it the next sequence number.
-pub async fn accept(ctx: &Ctx, index: &str, documents: &[Document]) -> Result<u64> {
-    let bytes = serde_json::to_vec(documents)?;
+/// Stores a batch and gives it the next sequence number. A call with the same id as an earlier one
+/// changes nothing and gets the earlier number: accepted again, it could undo newer changes.
+pub async fn accept(ctx: &Ctx, index: &str, changes: &Changes, call: Option<&str>) -> Result<u64> {
+    if let Some(sequence) = earlier(ctx, index, call).await? {
+        return Ok(sequence);
+    }
+    let bytes = serde_json::to_vec(changes)?;
     let (file, size) = (ctx.ulid(), bytes.len() as u64);
     ctx.bucket::<Files>().put(batch_path(index, file), bytes).content_type("application/json").await?;
-    step("accept: file written")?;
+    step("accept: file written").await?;
 
     let table = ctx.table::<Record>();
     for attempt in 0..10u32 {
@@ -37,20 +42,33 @@ pub async fn accept(ctx: &Ctx, index: &str, documents: &[Document]) -> Result<u6
         let Data::Counter(last) = counter.data else { return Err(Error::internal("the counter is damaged")) };
         let sequence = last + 1;
         counter.data = Data::Counter(sequence);
-        let batch = Batch { sequence, file, size, documents: documents.len() as u32 };
-        let done = table
+        let batch = Batch { sequence, file, size, documents: (changes.put.len() + changes.delete.len()) as u32 };
+        let mut write = table
             .batch(Record::partition(&index.to_string()))
             .replace(&counter)
-            .insert(&Record::new(index, ctx.now(), Data::Batch(batch)))
-            .commit()
-            .await;
-        match done {
+            .insert(&Record::new(index, ctx.now(), Data::Batch(batch)));
+        if let Some(id) = call {
+            write = write.insert(&Record::call(index, ctx.now(), id, sequence));
+        }
+        match write.commit().await {
             Ok(_) => return Ok(sequence),
-            Err(e) if lost_race(&e) => ctx.sleep(Duration::from_millis(20 << attempt.min(5))).await,
+            Err(e) if lost_race(&e) => {
+                // perhaps to the same call, or to our own write after an unclear network error
+                if let Some(sequence) = earlier(ctx, index, call).await? {
+                    return Ok(sequence);
+                }
+                ctx.sleep(Duration::from_millis(20 << attempt.min(5))).await
+            }
             Err(e) => return Err(e),
         }
     }
     Err(Error::unavailable("too many batches are being added to this index at once; try again"))
+}
+
+async fn earlier(ctx: &Ctx, index: &str, call: Option<&str>) -> Result<Option<u64>> {
+    let Some(id) = call else { return Ok(None) };
+    let row = ctx.table::<Record>().get(&Record::item(index, &format!("{CALL_PREFIX}{id}"))).await?;
+    Ok(row.and_then(|r| if let Data::Call(sequence) = r.data { Some(sequence) } else { None }))
 }
 
 #[on_change(Record)]
@@ -95,8 +113,8 @@ pub(crate) async fn run(ctx: &Ctx, msg: IndexBatches) -> Result<()> {
 /// Indexes the next waiting batches. `false` if there are none.
 async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
     let table = ctx.table::<Record>();
-    step("index: started")?;
-    let (mut doc, mut m) = manifest(ctx, index).await?;
+    step("index: started").await?;
+    let (doc, mut m) = manifest(ctx, index).await?;
 
     let rows = table
         .query(Record::partition(&index.to_string()))
@@ -115,10 +133,11 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
     }
 
     let trial_key = Record::item(index, TRIAL);
-    let tries = match table.get(&trial_key).await?.map(|d| d.into_inner().data) {
-        Some(Data::Trial(t)) if t.sequence == first.sequence => t.tries,
-        _ => 0,
+    let trial = match table.get(&trial_key).await?.map(|d| d.into_inner().data) {
+        Some(Data::Trial(t)) if t.sequence == first.sequence => Some(t),
+        _ => None,
     };
+    let tries = trial.map_or(0, |t| t.tries);
     let mut run = vec![];
     let mut size = 0;
     for (b, expected) in waiting.into_iter().zip(first.sequence..) {
@@ -131,7 +150,9 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
     }
     let last = run.last().map_or(first.sequence, |b| b.sequence);
 
-    if tries >= MAX_TRIES {
+    let counts = trial.is_none_or(|t| ctx.now() - TRY_SPACING >= t.began);
+    let mut retired = vec![];
+    if tries >= MAX_TRIES && counts {
         // Its documents stay in the bucket, and the API reports it.
         m.set_aside.push(first.clone());
         m.applied = first.sequence;
@@ -141,34 +162,87 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
         if files.as_ref().is_err_and(|e| e.kind() != ErrorKind::NotFound) {
             return files.map(|_| true);
         }
-        table.put(&Record::new(index, ctx.now(), Data::Trial(Trial { sequence: first.sequence, tries: tries + 1 }))).await?;
-        step("index: try noted")?;
+        if counts {
+            let trial = Trial { sequence: first.sequence, tries: tries + 1, began: ctx.now() };
+            table.put(&Record::new(index, ctx.now(), Data::Trial(trial))).await?;
+        }
+        step("index: try noted").await?;
 
-        let documents = parse(&files?)?;
-        let segment = engine::build(&m.schema, &documents.values().collect::<Vec<_>>())?;
-        step("index: segment built")?;
-        let id = ctx.ulid();
-        m.segments.push(SegmentEntry {
-            id,
-            size: segment.bytes.len() as u64,
-            footer: segment.footer as u64,
-            documents: segment.documents,
-        });
+        let changes = parse(&files?)?;
+        let documents: Vec<&Document> = changes.values().flatten().collect();
+        let built = if documents.is_empty() { None } else { Some(engine::build(&m.schema, &documents)?) };
+        step("index: segment built").await?;
+
+        let ids: Vec<&str> = changes.keys().map(String::as_str).collect();
+        retired = delete(ctx, index, &mut m, &ids).await?;
+        step("index: deletes uploaded").await?;
+        if let Some(segment) = built {
+            m.segments.push(upkeep::upload(ctx, index, segment).await?);
+        }
         m.applied = last;
-        ctx.bucket::<Files>().put(segment_path(index, id), segment.bytes).await?;
-        step("index: segment uploaded")?;
+        step("index: segment uploaded").await?;
     }
 
-    doc.data = Data::Manifest(m.clone());
-    match table.replace(&doc).await {
-        // Someone else was faster. The uploaded file is not deleted here: after an unclear network
-        // error, our own write may be the one that won. Clean-up (section 7) decides later.
-        Err(e) if lost_race(&e) => return Ok(true),
-        r => _ = r?,
+    if !commit(ctx, index, doc, m.clone(), retired).await? {
+        // Someone else was faster. The uploaded files are not deleted here: after an unclear network
+        // error, our own write may be the one that won. Clean-up (section 7) decides later. The
+        // work itself succeeded, so it doesn't count against the batch.
+        table.delete(&trial_key).await?;
+        return Ok(true);
     }
-    step("index: manifest replaced")?;
+    step("index: manifest replaced").await?;
+    if upkeep::choose(&m).is_some() {
+        ctx.send(MergeSegments { index: index.into() }).await?;
+    }
     clean_up(ctx, index, &m, &run).await?;
     Ok(true)
+}
+
+/// Marks older versions of these documents as deleted, in new files that `m` then refers to.
+/// Returns the files it no longer refers to.
+async fn delete(ctx: &Ctx, index: &str, m: &mut Manifest, ids: &[&str]) -> Result<Vec<String>> {
+    // not all at once, because each needs the segment's dictionary in memory
+    let mut changed = vec![];
+    for (group, entries) in m.segments.chunks(PARALLEL_SEGMENTS).enumerate() {
+        let found = entries.iter().map(|s| delete_in(ctx, index, &m.schema, s, ids));
+        let found = futures::future::try_join_all(found).await?;
+        changed.extend(found.into_iter().enumerate().filter_map(|(i, d)| Some((group * PARALLEL_SEGMENTS + i, d?))));
+    }
+    let mut retired = vec![];
+    for (i, deletes) in changed {
+        let s = &mut m.segments[i];
+        retired.extend(s.deletes.take().map(|old| deletes_path(index, old.file)));
+        s.deletes = Some(deletes);
+    }
+    retired.extend(upkeep::drop_empty(index, m));
+    Ok(retired)
+}
+
+async fn delete_in(ctx: &Ctx, index: &str, schema: &IndexSchema, s: &SegmentEntry, ids: &[&str]) -> Result<Option<Deletes>> {
+    let path = segment_path(index, s.id);
+    let part = |start: u64, end: u64| (path.clone(), start, end);
+    let footer = fetch_all(ctx, vec![part(s.size - s.footer, s.size)]).await?;
+    let dir = PackDirectory::from_footer(s.size as usize, &footer[0])?;
+    let found = loop {
+        if let Some(found) = engine::find(schema, &dir, ids.iter().copied())? {
+            break found;
+        }
+        let missing = dir.take_missing();
+        let parts = missing.iter().map(|r| part(r.start as u64, r.end as u64)).collect();
+        for (r, bytes) in missing.iter().zip(fetch_all(ctx, parts).await?) {
+            dir.supply(r.start, &bytes);
+        }
+    };
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let mut deleted = upkeep::deleted(ctx, index, s).await?;
+    let before = deleted.count();
+    found.into_iter().for_each(|d| deleted.insert(d));
+    match deleted.count() > before {
+        true => upkeep::upload_deletes(ctx, index, &deleted).await.map(Some),
+        false => Ok(None),
+    }
 }
 
 async fn fetch(ctx: &Ctx, index: &str, run: &[Batch]) -> Result<Vec<Bytes>> {
@@ -179,13 +253,14 @@ async fn fetch(ctx: &Ctx, index: &str, run: &[Batch]) -> Result<Vec<Bytes>> {
     Ok(out)
 }
 
-/// The documents of a run. When an `id` occurs twice, the later one wins.
-fn parse(files: &[Bytes]) -> Result<BTreeMap<String, Document>> {
+/// What happens to each document of a run: its new content, or `None` to delete it. The latest
+/// change wins.
+fn parse(files: &[Bytes]) -> Result<BTreeMap<String, Option<Document>>> {
     let mut out = BTreeMap::new();
     for f in files {
-        for d in serde_json::from_slice::<Vec<Document>>(f)? {
-            out.insert(d.id.clone(), d);
-        }
+        let c = serde_json::from_slice::<Changes>(f)?;
+        out.extend(c.put.into_iter().map(|d| (d.id.clone(), Some(d))));
+        out.extend(c.delete.into_iter().map(|id| (id, None)));
     }
     Ok(out)
 }
@@ -197,7 +272,7 @@ async fn clean_up(ctx: &Ctx, index: &str, m: &Manifest, finished: &[Batch]) -> R
         if !m.set_aside.iter().any(|s| s.sequence == b.sequence) {
             ctx.bucket::<Files>().delete(batch_path(index, b.file)).await?;
         }
-        step("clean up: file deleted")?;
+        step("clean up: file deleted").await?;
         let row = Record::new(index, ctx.now(), Data::Batch(b.clone()));
         ctx.table::<Record>().delete(&Record::item(index, &row.item)).await?;
     }

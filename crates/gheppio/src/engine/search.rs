@@ -6,14 +6,13 @@ use std::ops::Range;
 use rondine::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tantivy::collector::TopDocs;
 use tantivy::directory::Directory;
-use tantivy::query::{Bm25StatisticsProvider, Query};
+use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Query};
 use tantivy::schema::{Field, IndexRecordOption, Value as _};
-use tantivy::{DocAddress, Index, ReloadPolicy, Searcher, TantivyDocument, Term};
+use tantivy::{DocAddress, DocSet, Index, ReloadPolicy, Searcher, TantivyDocument, Term, TERMINATED};
 
 use super::document::format_date;
-use super::internal;
+use super::{internal, Deleted};
 use super::pack::PackDirectory;
 use super::query::{Expansions, Plan, Prefix, MAX_PREFIX_WORDS};
 use super::schema::{Compiled, IndexSchema, ID};
@@ -76,7 +75,10 @@ struct Segment {
     searcher: Option<Searcher>,
     /// Its statistics are included and the matches of every word are in memory.
     counted: bool,
-    top: Option<Vec<(f32, DocAddress)>>,
+    deleted: Deleted,
+    /// Place of each document in `id` order. Only loaded when equal scores need it.
+    ranks: Option<Vec<u32>>,
+    top: Option<Vec<(f32, u32)>>,
 }
 
 impl Segment {
@@ -100,7 +102,7 @@ pub struct Search {
     segments: Vec<Segment>,
     statistics: Statistics,
     expansions: Expansions,
-    winners: Option<Vec<(f32, usize, DocAddress)>>,
+    winners: Option<Vec<(f32, usize, u32)>>,
 }
 
 impl Search {
@@ -126,8 +128,8 @@ impl Search {
     }
 
     /// Adds a segment. All of them must be there before the first `run`.
-    pub fn add(&mut self, dir: PackDirectory) {
-        self.segments.push(Segment { dir, searcher: None, counted: false, top: None });
+    pub fn add(&mut self, dir: PackDirectory, deleted: Deleted) {
+        self.segments.push(Segment { dir, searcher: None, counted: false, deleted, ranks: None, top: None });
     }
 
     /// Runs as far as the blocks in memory allow. `None` means: fetch what `take_missing`
@@ -146,8 +148,7 @@ impl Search {
         let query = self.plan.query(&self.expansions);
         for s in &mut self.segments {
             if s.top.is_none() {
-                s.top = s.wait(top(s.searcher.as_ref(), &*query, self.limit, &self.statistics))?;
-                complete &= s.top.is_some();
+                complete &= find_top(s, self.compiled.id, &*query, self.limit, &self.statistics)?;
             }
         }
         if !complete {
@@ -166,10 +167,10 @@ impl Search {
             all
         });
         let mut hits = vec![];
-        for (score, i, address) in winners.iter() {
+        for (score, i, doc) in winners.iter() {
             let s = &self.segments[*i];
             let Some(searcher) = &s.searcher else { continue };
-            match s.wait(searcher.doc::<TantivyDocument>(*address))? {
+            match s.wait(searcher.doc::<TantivyDocument>(DocAddress::new(0, *doc)))? {
                 Some(d) => hits.push(hit(&self.compiled, *score, &d)),
                 None => complete = false,
             }
@@ -231,7 +232,8 @@ impl Search {
         for (f, n) in tokens {
             *self.statistics.words.entry(f).or_default() += n;
         }
-        self.statistics.documents += searcher.num_docs();
+        // deleted documents count until a merge removes them, as they do in the words' statistics
+        self.statistics.documents += searcher.segment_readers().iter().map(|r| r.max_doc() as u64).sum::<u64>();
         for (prefix, words) in expansions {
             let all = self.expansions.entry(prefix.clone()).or_default();
             all.extend(words);
@@ -258,9 +260,108 @@ fn too_many(p: &Prefix) -> Error {
     Error::limit_exceeded(format!("`{}*` stands for more than {MAX_PREFIX_WORDS} words; use a longer start", p.start))
 }
 
-fn top(s: Option<&Searcher>, q: &dyn Query, limit: usize, st: &Statistics) -> tantivy::Result<Vec<(f32, DocAddress)>> {
-    let Some(s) = s else { return Ok(vec![]) };
-    s.search_with_statistics_provider(q, &TopDocs::with_limit(limit).order_by_score(), st)
+/// Finds the best documents of one segment. `false` if a block is missing.
+fn find_top(s: &mut Segment, id: Field, q: &dyn Query, limit: usize, st: &Statistics) -> Result<bool> {
+    let Some(searcher) = &s.searcher else { return Ok(false) };
+    if s.ranks.is_none() {
+        let Some((best, cut)) = s.wait(top(searcher, q, limit, st, &s.deleted, None))? else { return Ok(false) };
+        if !cut {
+            s.top = Some(best);
+            return Ok(true);
+        }
+        // Several documents share the last place. The first `id`s get it, so that the answer
+        // doesn't depend on where documents are stored.
+        s.ranks = s.wait(ranks(searcher, id))?;
+    }
+    let Some(ranks) = &s.ranks else { return Ok(false) };
+    s.top = s.wait(top(searcher, q, limit, st, &s.deleted, Some(ranks)))?.map(|t| t.0);
+    Ok(s.top.is_some())
+}
+
+/// The best documents, and whether one with the same score as the last was left out.
+fn top(
+    s: &Searcher,
+    q: &dyn Query,
+    limit: usize,
+    st: &Statistics,
+    deleted: &Deleted,
+    ranks: Option<&[u32]>,
+) -> tantivy::Result<(Vec<(f32, u32)>, bool)> {
+    let weight = q.weight(EnableScoring::enabled_from_statistics_provider(st, s))?;
+    let place = |doc: u32| ranks.map_or(doc, |r| r[doc as usize]);
+    let mut best: Vec<(f32, u32)> = Vec::with_capacity(limit + 1);
+    let mut left_out = f32::MIN;
+    let mut threshold = f32::MIN;
+    for r in s.segment_readers() {
+        weight.for_each_pruning(threshold, r, &mut |doc, score| {
+            if !deleted.contains(doc) {
+                let at = best.partition_point(|b| b.0 > score || (b.0 == score && place(b.1) < place(doc)));
+                best.insert(at, (score, doc));
+                if best.len() > limit {
+                    left_out = left_out.max(best.pop().map_or(f32::MIN, |b| b.0));
+                }
+                if best.len() == limit {
+                    // Only higher scores are reported, and equal ones matter here. The margin also
+                    // covers rounding in Tantivy's estimates of what a block can score.
+                    let last = best[limit - 1].0;
+                    threshold = last - last.abs() * 1e-6 - f32::MIN_POSITIVE;
+                }
+            }
+            threshold
+        })?;
+    }
+    let cut = best.len() == limit && best[limit - 1].0 == left_out;
+    Ok((best, cut))
+}
+
+/// The place of each document in `id` order. The dictionary of `id`s is sorted, and each belongs to
+/// one document.
+fn ranks(s: &Searcher, id: Field) -> tantivy::Result<Vec<u32>> {
+    let mut out = vec![];
+    for r in s.segment_readers() {
+        out.resize(r.max_doc() as usize, 0);
+        let index = r.inverted_index(id)?;
+        let mut ids = index.terms().stream()?;
+        let (mut rank, mut failed) = (0, None);
+        while ids.advance() {
+            match index.read_postings_from_terminfo(ids.value(), IndexRecordOption::Basic) {
+                Ok(p) if p.doc() != TERMINATED => out[p.doc() as usize] = rank,
+                Ok(_) => {}
+                Err(e) => failed = Some(e), // go on, to ask for all blocks at once
+            }
+            rank += 1;
+        }
+        if let Some(e) = failed {
+            return Err(e.into());
+        }
+    }
+    Ok(out)
+}
+
+/// The numbers of the documents with these `id`s. `None` if a block is missing, as in `Search::run`.
+pub fn find<'a>(schema: &IndexSchema, dir: &PackDirectory, ids: impl Iterator<Item = &'a str>) -> Result<Option<Vec<u32>>> {
+    let id = schema.compile()?.id;
+    let run = || -> tantivy::Result<Vec<u32>> {
+        let s = open(dir)?;
+        let (mut out, mut failed) = (vec![], None);
+        let index = s.segment_reader(0).inverted_index(id)?;
+        for i in ids {
+            match index.read_postings(&Term::from_field_text(id, i), IndexRecordOption::Basic) {
+                Ok(Some(p)) if p.doc() != TERMINATED => out.push(p.doc()),
+                Ok(_) => {}
+                Err(e) => failed = Some(e),
+            }
+        }
+        match failed {
+            Some(e) => Err(e.into()),
+            None => Ok(out),
+        }
+    };
+    match run() {
+        Ok(l) => Ok(Some(l)),
+        Err(_) if dir.has_missing() => Ok(None),
+        Err(e) => Err(internal(e)),
+    }
 }
 
 /// Reads the matches of a word now. Left to itself, a search stops at the first missing block.

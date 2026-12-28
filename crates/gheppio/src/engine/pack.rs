@@ -37,6 +37,8 @@ struct Contents {
 #[derive(Default)]
 struct Cache {
     blocks: HashMap<usize, OwnedBytes>,
+    /// The whole file, if it was loaded at once.
+    whole: Option<OwnedBytes>,
     missing: BTreeSet<usize>,
     /// When set, every block read is noted here.
     trace: Option<BTreeSet<usize>>,
@@ -60,8 +62,9 @@ fn block_range(b: usize, len: usize) -> Range<usize> {
     b * BLOCK..((b + 1) * BLOCK).min(len)
 }
 
-/// Packs the only segment of an index; returns the file and the length of its footer.
-pub(super) fn pack(index: &Index, ram: &RamDirectory) -> Result<(Vec<u8>, usize)> {
+/// Packs the only segment of an index; returns the file and the length of its footer. Takes the
+/// index, to free its memory early.
+pub(super) fn pack(index: Index, ram: RamDirectory) -> Result<(Vec<u8>, usize)> {
     let mut out = vec![];
     let mut files = BTreeMap::new();
     let listed: BTreeSet<PathBuf> = index.load_metas().map_err(internal)?.list_segment_files().into_iter().collect();
@@ -77,6 +80,8 @@ pub(super) fn pack(index: &Index, ram: &RamDirectory) -> Result<(Vec<u8>, usize)
     let data_len = out.len();
     let meta = ram.atomic_read(Path::new(META)).map_err(|e| internal(e.into()))?;
     let meta = String::from_utf8(meta).map_err(|_| damaged("meta"))?;
+
+    drop((index, ram));
 
     let dir = PackDirectory::new(files.clone(), &meta, data_len);
     dir.supply(0, &out);
@@ -138,6 +143,17 @@ impl PackDirectory {
         Ok(dir)
     }
 
+    /// Opens a segment file that is completely in memory.
+    pub fn whole(bytes: Vec<u8>, footer: usize) -> Result<Self> {
+        let start = bytes.len().checked_sub(footer).ok_or_else(|| damaged("too short"))?;
+        let dir = Self::from_footer(bytes.len(), &bytes[start..])?;
+        let mut c = dir.cache();
+        c.blocks.clear();
+        c.whole = Some(OwnedBytes::new(bytes));
+        drop(c);
+        Ok(dir)
+    }
+
     /// Adds fetched bytes. `start` must be the start of a range from `take_missing`.
     pub fn supply(&self, start: usize, bytes: &[u8]) {
         let mut c = self.cache();
@@ -174,6 +190,9 @@ impl PackDirectory {
         let mut c = self.cache();
         if let Some(t) = &mut c.trace {
             t.extend(blocks.clone());
+        }
+        if let Some(whole) = &c.whole {
+            return Ok(whole.slice(r));
         }
         let missing: Vec<_> = blocks.clone().filter(|b| !c.blocks.contains_key(b)).collect();
         if !missing.is_empty() {

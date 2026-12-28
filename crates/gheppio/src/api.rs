@@ -1,12 +1,12 @@
 //! The HTTP API (DESIGN.md, section 3). Access control is step 3 of the plan: until then, anyone
 //! who can reach the service can use it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rondine::prelude::*;
 
-use crate::engine::{Document, FieldType, Hit, IndexSchema, SearchRequest};
-use crate::model::{manifest, Batch, Data, Manifest, Record, COUNTER, FORMAT};
+use crate::engine::{FieldType, Hit, IndexSchema, SearchRequest};
+use crate::model::{lost_race, manifest, Batch, Changes, Data, Manifest, Record, COUNTER, FORMAT};
 use crate::{indexing, searching};
 
 #[derive(Debug, Deserialize)]
@@ -27,12 +27,6 @@ pub struct IndexInfo {
     pub bytes: u64,
     /// Batches that could not be indexed.
     pub set_aside: Vec<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Changes {
-    pub put: Vec<Document>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,7 +60,7 @@ pub async fn create_index(ctx: Ctx, Path(index): Path<String>, Json(req): Json<N
         .commit()
         .await;
     if let Err(e) = created {
-        if !indexing::lost_race(&e) {
+        if !lost_race(&e) {
             return Err(e.into());
         }
         if manifest(&ctx, &index).await?.1.schema != schema {
@@ -90,24 +84,35 @@ async fn info(ctx: &Ctx, index: String) -> ApiResult<IndexInfo> {
         fields: m.schema.fields,
         accepted,
         applied: m.applied,
-        documents: m.segments.iter().map(|s| s.documents as u64).sum(),
+        documents: m.segments.iter().map(|s| (s.documents - s.deleted()) as u64).sum(),
         segments: m.segments.len(),
         bytes: m.segments.iter().map(|s| s.size).sum(),
         set_aside: m.set_aside.iter().map(|b: &Batch| b.sequence).collect(),
     })
 }
 
-/// Accepts documents. They are safe once this returns, and searchable soon after.
+/// Rondine sends this with calls between apps, the same for every attempt.
+const CALL_ID_HEADER: &str = "rondine-call-id";
+
+/// Accepts documents to add, replace or delete. They are safe once this returns, and searchable soon after.
 #[endpoint(POST "/indexes/{index}/documents")]
-pub async fn add_documents(ctx: Ctx, Path(index): Path<String>, Json(req): Json<Changes>) -> ApiResult<(StatusCode, Json<Accepted>)> {
+pub async fn add_documents(ctx: Ctx, Path(index): Path<String>, headers: HeaderMap, Json(req): Json<Changes>) -> ApiResult<(StatusCode, Json<Accepted>)> {
     let (_, m) = manifest(&ctx, &index).await?;
-    if req.put.is_empty() {
-        return Err(ApiError::bad_request("`put` has no documents"));
+    if req.put.is_empty() && req.delete.is_empty() {
+        return Err(ApiError::bad_request("`put` and `delete` are both empty"));
+    }
+    let put: BTreeSet<_> = req.put.iter().map(|d| &d.id).collect();
+    if let Some(id) = req.delete.iter().find(|id| put.contains(id)) {
+        return Err(ApiError::bad_request(format!("document `{id}` is in both `put` and `delete`")));
     }
     for d in &req.put {
         d.check(&m.schema)?;
     }
-    let sequence = indexing::accept(&ctx, &index, &req.put).await?;
+    let call = headers.get(CALL_ID_HEADER).map(|v| v.to_str().unwrap_or_default());
+    if call.is_some_and(|id| id.is_empty() || id.len() > 200) {
+        return Err(ApiError::bad_request(format!("`{CALL_ID_HEADER}` must have 1 to 200 ASCII characters")));
+    }
+    let sequence = indexing::accept(&ctx, &index, &req, call).await?;
     Ok((StatusCode::ACCEPTED, Json(Accepted { sequence })))
 }
 

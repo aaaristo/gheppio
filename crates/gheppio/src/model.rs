@@ -2,7 +2,7 @@
 
 use rondine::prelude::*;
 
-use crate::engine::IndexSchema;
+use crate::engine::{Document, IndexSchema};
 
 /// Version of the layout of the table, the bucket and the segment files.
 pub const FORMAT: u32 = 1;
@@ -32,6 +32,10 @@ pub enum Data {
     Counter(u64),
     Batch(Batch),
     Trial(Trial),
+    /// Files that searches on an older version may still need, by path.
+    Retired(Vec<String>),
+    /// The sequence number given to a call from another app, to recognise it when repeated.
+    Call(u64),
 }
 
 /// The current version of an index. Replacing it is what makes new segments visible.
@@ -54,6 +58,21 @@ pub struct SegmentEntry {
     /// Length of the footer, so that it can be fetched exactly.
     pub footer: u64,
     pub documents: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletes: Option<Deletes>,
+}
+
+/// The documents of a segment that were deleted or replaced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Deletes {
+    pub file: Ulid,
+    pub count: u32,
+}
+
+impl SegmentEntry {
+    pub fn deleted(&self) -> u32 {
+        self.deletes.as_ref().map_or(0, |d| d.count)
+    }
 }
 
 /// Documents accepted by one request.
@@ -71,12 +90,16 @@ pub struct Batch {
 pub struct Trial {
     pub sequence: u64,
     pub tries: u32,
+    /// When the last of them began.
+    pub began: Timestamp,
 }
 
 pub const MANIFEST: &str = "manifest";
 pub const COUNTER: &str = "counter";
 pub const TRIAL: &str = "trial";
 pub const BATCH_PREFIX: &str = "batch#";
+pub const RETIRED_PREFIX: &str = "retired#";
+pub const CALL_PREFIX: &str = "call#";
 
 impl Record {
     pub fn new(index: &str, now: Timestamp, data: Data) -> Self {
@@ -84,9 +107,23 @@ impl Record {
             Data::Manifest(_) => (MANIFEST.into(), MANIFEST),
             Data::Counter(_) => (COUNTER.into(), COUNTER),
             Data::Trial(_) => (TRIAL.into(), TRIAL),
+            Data::Retired(_) => (RETIRED_PREFIX.into(), "retired"), // `retired` and `call` add the rest
+            Data::Call(_) => (CALL_PREFIX.into(), "call"),
             Data::Batch(b) => (format!("{BATCH_PREFIX}{:020}", b.sequence), "batch"),
         };
         Record { index: index.into(), item, kind: kind.into(), created_at: now, data }
+    }
+
+    pub fn retired(index: &str, now: Timestamp, id: Ulid, files: Vec<String>) -> Self {
+        let mut r = Record::new(index, now, Data::Retired(files));
+        r.item += &id.to_string();
+        r
+    }
+
+    pub fn call(index: &str, now: Timestamp, id: &str, sequence: u64) -> Self {
+        let mut r = Record::new(index, now, Data::Call(sequence));
+        r.item += id;
+        r
     }
 
     pub fn item(index: &str, item: &str) -> Key<Record> {
@@ -104,6 +141,34 @@ pub fn batch_path(index: &str, id: Ulid) -> String {
 
 pub fn segment_path(index: &str, id: Ulid) -> String {
     format!("{index}/segments/{id}")
+}
+
+pub fn deletes_path(index: &str, id: Ulid) -> String {
+    format!("{index}/deletes/{id}")
+}
+
+/// What a batch file holds. No `id` is in both lists.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Changes {
+    #[serde(default)]
+    pub put: Vec<Document>,
+    #[serde(default)]
+    pub delete: Vec<String>,
+}
+
+/// Merge small segments of an index, if there are enough.
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(queue = "merge-segments", max_attempts = 5)]
+pub struct MergeSegments {
+    pub index: String,
+}
+
+/// Delete the files that an index no longer needs.
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(queue = "clean-up", max_attempts = 5)]
+pub struct CleanUp {
+    pub index: String,
 }
 
 /// Index the waiting batches of an index. Carries no batch, so a repeated message is harmless.
@@ -125,4 +190,25 @@ pub async fn manifest(ctx: &Ctx, index: &str) -> Result<(Doc<Record>, Manifest)>
         return Err(Error::internal(format!("index `{index}` has format {}, this version reads {FORMAT}", m.format)));
     }
     Ok((doc, m))
+}
+
+/// Makes a new version of the index current, and notes the files it no longer lists. `false` if
+/// the manifest changed since it was read.
+pub async fn commit(ctx: &Ctx, index: &str, mut doc: Doc<Record>, m: Manifest, retired: Vec<String>) -> Result<bool> {
+    doc.data = Data::Manifest(m);
+    let table = ctx.table::<Record>();
+    let mut batch = table.batch(Record::partition(&index.to_string())).replace(&doc);
+    if !retired.is_empty() {
+        batch = batch.insert(&Record::retired(index, ctx.now(), ctx.ulid(), retired));
+    }
+    match batch.commit().await {
+        Ok(_) => Ok(true),
+        Err(e) if lost_race(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a conditional write failed because someone else was faster.
+pub fn lost_race(e: &Error) -> bool {
+    matches!(e.kind(), rondine::ErrorKind::Conflict | rondine::ErrorKind::PreconditionFailed)
 }

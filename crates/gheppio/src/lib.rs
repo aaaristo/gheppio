@@ -9,6 +9,7 @@ pub mod engine;
 pub mod indexing;
 pub mod model;
 pub mod searching;
+pub mod upkeep;
 #[cfg(test)]
 mod tests;
 
@@ -21,12 +22,15 @@ pub fn app() -> App {
         .bucket::<model::Files>()
         .on_change(indexing::record_changed)
         .on_message(indexing::index_batches)
+        .on_message(upkeep::merge_segments)
+        .on_message(upkeep::clean_index)
         .schedule(indexing::requeue_waiting)
+        .schedule(upkeep::clean_all)
 }
 
-/// Where tests stop the work, as if the process had died there. Does nothing in a real build.
-pub(crate) fn step(_name: &'static str) -> Result<()> {
+/// Where tests stop the work, as if the process had died there, or let another handler run. Does nothing in a real build.
+pub(crate) async fn step(_name: &'static str) -> Result<()> {
     #[cfg(test)]
-    tests::maybe_crash(_name)?;
+    tests::at_step(_name).await?;
     Ok(())
 }

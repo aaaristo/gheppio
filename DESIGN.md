@@ -1,7 +1,7 @@
 # Gheppio design
 
-Status: draft, 2026-12-28. Steps 0 and 1 of the plan exist (section 14): adding documents, indexing and
-searching, tested locally. The sizes marked "to measure" are starting guesses.
+Status: draft, 2026-12-28. Steps 0 to 2 of the plan exist (section 14): adding, replacing and deleting
+documents, searching, merging and clean-up, tested locally. The sizes marked "to measure" are starting guesses.
 
 ## 1. Summary
 
@@ -74,6 +74,7 @@ POST /indexes/notes/search
 - Unknown fields, in the schema's options or in documents, are refused with `400` and never ignored.
 - `at_least` is for reading your own writes: the search waits a few seconds for that batch to be
   indexed, then answers `409` if it still isn't.
+- A repeated `rondine-call-id` header returns the first call's `sequence` and changes nothing (section 5).
 - `parent` is a reserved, optional document field: the id of the larger document this one is part of.
 - A document can have at most 1 MB of text (to measure). A larger one is refused with `413` and a
   message that points to passages. Nothing from that request is accepted.
@@ -85,10 +86,12 @@ it can be atomic.
 
 | Where | Key | Content |
 |---|---|---|
-| Table | `{index}` / `manifest` | Schema, segment list, `applied` (last indexed sequence), `retired` files (section 7), format version |
+| Table | `{index}` / `manifest` | Schema, segment list, `applied` (last indexed sequence), batches set aside, format version |
 | Table | `{index}` / `counter` | Last sequence number given out |
 | Table | `{index}` / `batch#{sequence}` | Pointer to a batch file |
 | Table | `{index}` / `trial` | How often indexing the next batch was tried (section 5) |
+| Table | `{index}` / `retired#{id}` | Files that one manifest replacement stopped listing (section 7) |
+| Table | `{index}` / `call#{id}` | Sequence number given to a call from another app, kept for an hour |
 | Bucket | `{index}/batches/{id}` | Documents waiting to be indexed |
 | Bucket | `{index}/segments/{id}` | One segment, never modified |
 | Bucket | `{index}/deletes/{id}` | Which documents of a segment are no longer valid |
@@ -116,13 +119,20 @@ manifest stores the footer's length, so one request fetches exactly the footer.
 The document is accepted at step 3. A crash before that leaves only an unused file, which clean-up
 removes. Queue messages are limited to 64 KB, so they never carry documents.
 
+**Repeated calls.** Rondine apps can call each other, and `.send_later()` may deliver a call twice. A
+late copy, accepted as a new batch, could replace newer documents with older ones. Rondine gives every
+attempt the same `rondine-call-id`, so step 3 also stores that id, and a repeat gets the first answer.
+This doesn't put *different* calls in order: when one fails and a later one overtakes it, the older
+version wins. Apps that change a document often should wait for the answer instead, until documents
+can carry a version number of their own.
+
 **Indexing (in the background):** the table's change handler sees the new batch and queues an
 "index this" message. The handler of that message:
 
 1. Reads the manifest and the batches after `applied`, in order, up to a size limit.
-2. Builds one segment from them. When an `id` occurs twice, the highest sequence wins.
+2. Builds one segment from them. When an `id` occurs twice, the latest change wins.
 3. Finds older versions of those `id`s in existing segments and writes new `deletes` files.
-4. Uploads the files, then replaces the manifest **only if it hasn't changed** since step 1.
+4. Uploads the files, then, in one table batch, notes the files that are no longer listed and replaces the manifest **only if it hasn't changed** since step 1.
 
 If two handlers work at once, one manifest replacement fails and that handler starts again. It leaves
 its file for clean-up instead of deleting it: after an unclear network error, a replacement that seems
@@ -134,13 +144,15 @@ queues them again.
 
 **A batch that always fails must not stop the ones behind it.** Batches are checked when accepted, so
 this should only happen through a bug, a damaged file or too little memory. The number of tries is
-written before the work starts, so that runs killed halfway count too. After three tries the batch is
+written before the work starts, so that runs killed halfway count too. Tries less than 30 seconds
+apart count once, because several handlers often start on the same batch. After three tries the batch is
 indexed alone; after six it is set aside: indexing continues without it, its file is kept, and
 `GET /indexes/{index}` reports it. A bucket that can't be reached doesn't count as a try.
 
-**Cost of replacing documents.** Step 3 looks up every incoming `id` in every segment. A small filter
-in each segment footer rules out most segments without reading more. Indexes that only ever add
-documents can turn replacing off and skip this step.
+**Cost of replacing documents.** Step 3 looks up every incoming `id` in every segment, so each run
+reads all footers, four segments at a time. That is slow for many small batches into a large index.
+Two improvements are planned: a small filter that rules out most segments without reading their
+footer, and a setting to skip this step for indexes that only ever add documents.
 
 **Write rate.** Every accepted batch updates the same `counter` document. Firestore's guidance has
 long been about one sustained write per second to a single document (check the current figure), so
@@ -201,7 +213,8 @@ with asynchronous reads that may help.
 
 **Ranking** is BM25 with word statistics from all segments, so results don't depend on how documents
 happen to be split up. Deleted documents still count in the statistics until a merge removes them.
-Equal scores are ordered by `id`.
+Equal scores are ordered by `id`, wherever the documents are stored. When documents tie for the last
+place in a segment, the search reads its list of `id`s to choose the first ones.
 
 Scores can differ in the last digit between platforms, because BM25 uses a logarithm that each
 platform's maths library rounds slightly differently. Two clouds with the same documents can also
@@ -214,8 +227,13 @@ silently.
 ## 7. Merging and clean-up
 
 Many small segments make searches slow, so background work merges them, with the same conditional
-manifest replacement as indexing. If the manifest changed meanwhile, a merge can still be kept when
-its input segments are all still listed and their `deletes` files are the same.
+manifest replacement as indexing. If the manifest changed meanwhile, a merge is still kept when its
+input segments are all still listed. Documents deleted while it ran are looked up in the inputs' new
+`deletes` files and marked in the merged segment, so constant updates can't starve merging.
+
+- **What is merged.** Four or more segments of similar size, up to 16 at once. Sizes are grouped in
+  steps of four, starting at 256 KB, so a document is copied only a few times. A segment is rewritten
+  on its own once more than a third of its documents are deleted.
 
 - **Size cap.** Rondine uploads a file from memory, and Cloudflare Workers have 128 MB. In step 0,
   merging and packing a 16 MB segment took 46 MB, and a 28 MB one 99 MB, without JavaScript's own
@@ -224,14 +242,15 @@ its input segments are all still listed and their `deletes` files are the same.
 - **Merge early.** In step 0, merging 32 small segments into 4 cut the storage requests of a typical
   search from 120-163 to 39-44.
 - **Retired files.** When a manifest replacement stops listing a segment or `deletes` file, the same
-  replacement adds it to `retired` with the current time. Clean-up deletes it once it has been there
-  for an hour, then removes the entry. The hour counts from when the file was unlisted, not from when
+  table batch adds a `retired#` row with its path. Clean-up runs hourly and deletes the file once the
+  row is an hour old, then the row. Rows are used because the list could outgrow the manifest. The hour counts from when the file was unlisted, not from when
   it was created, so searches that started on an older version can finish.
 - **Indexed batches.** Once the manifest's `applied` covers a batch, its `batch#` row is removed.
   Clean-up removes any such rows left behind by a crash.
 - **Abandoned files.** Clean-up also deletes files left by crashes and lost races: those at least an
-  hour old that no manifest entry (current or retired) and no `batch#` row refers to. It lists the
-  files first and reads the manifest and rows afterwards, so a file committed in between is kept. A
+  hour old that neither the manifest nor a `batch#` or `retired#` row refers to. It lists the files
+  first, then reads the manifest, the rows and the manifest again, so a file that comes into use or
+  moves from one to the other in between is kept. A
   waiting batch is never deleted, however long indexing has been stalled.
 
 ## 8. Text processing
@@ -247,6 +266,8 @@ large for a Worker. They aren't in the first version.
 
 ## 9. Security
 
+- **Other Rondine apps need no key** where Gheppio is deployed as a private app: the cloud checks who is
+  calling. Rondine doesn't support private apps on Azure yet. API keys are for everyone else.
 - API keys are stored as hashes and allow `search`, `write` or `admin` on named indexes.
 - A search key can carry a **fixed filter**, such as `owner = ada`, that the caller can't remove. This
   is how one index can serve several customers.
@@ -321,8 +342,11 @@ take 0.1 to 0.2 s, up to 1.2 s for phrases. The way forward is `get_ranges` in R
 Until then we recommend at most about 120 MB per index there.
 
 **Step 1 (2026-12-28):** done locally. The comparison and crash tests pass, and the crate compiles for
-WebAssembly, but it has not run on any cloud. Not there yet: replacing and deleting documents. Until
-step 2, sending an `id` again in a later request can show that document twice.
+WebAssembly, but it has not run on any cloud.
+
+**Step 2 (2026-12-28):** done locally. Tests stop the work at every step, and run indexers, merges and
+clean-up at the same time with random changes. Still to measure: merges near the 16 MB cap and
+replacing documents in large indexes, on each cloud.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 
@@ -345,5 +369,7 @@ step 2, sending an `id` again in a later request can show that document twice.
 ## 16. Open questions
 
 1. Is Gheppio only a service, or also a library that a Rondine app can include and call directly?
+   Calls between apps (after Rondine 0.0.3) make the service easy to use from other apps, so a library
+   is less needed.
 2. What is the first real use: Stormo's memory, documentation search, or something else?
 3. Which languages matter first?

@@ -1,6 +1,7 @@
 //! Tantivy without threads, blocking reads or files. Everything here is ordinary computation, so
 //! that it behaves the same on every target, including WebAssembly.
 
+mod deleted;
 mod document;
 mod pack;
 mod query;
@@ -8,14 +9,16 @@ mod schema;
 mod search;
 mod text;
 
+pub use deleted::{deleted_since, Deleted};
 pub use document::Document;
 pub use pack::{PackDirectory, BLOCK};
 pub use schema::{FieldType, IndexSchema};
-pub use search::{Hit, Search, SearchRequest};
+pub use search::{find, Hit, Search, SearchRequest};
 pub use text::TEXT_RULES;
 
 use rondine::{Error, Result};
 use tantivy::directory::RamDirectory;
+use tantivy::indexer::merge_filtered_segments;
 use tantivy::{Index, IndexSettings};
 
 /// Memory for the term table while building; the smallest that Tantivy's own writer accepts.
@@ -40,19 +43,40 @@ pub fn build(schema: &IndexSchema, documents: &[&Document]) -> Result<Segment> {
     let mut writer = Index::builder()
         .schema(compiled.tantivy.clone())
         .tokenizers(compiled.tokenizers.clone())
-        // the default compresses stored fields on a thread of its own
-        .settings(IndexSettings { docstore_compress_dedicated_thread: false, ..Default::default() })
+        .settings(settings())
         .single_segment_index_writer(ram.clone(), BUILD_BUDGET)
         .map_err(internal)?;
-    // In `id` order, because Tantivy orders equal scores by position in the segment.
-    let mut sorted = documents.to_vec();
-    sorted.sort_by(|a, b| a.id.cmp(&b.id));
-    for d in &sorted {
+    for d in documents {
         writer.add_document(d.to_tantivy(&compiled)?).map_err(internal)?;
     }
     let index = writer.finalize().map_err(internal)?;
-    let (bytes, footer) = pack::pack(&index, &ram)?;
-    Ok(Segment { bytes, footer, documents: sorted.len() as u32 })
+    let (bytes, footer) = pack::pack(index, ram)?;
+    Ok(Segment { bytes, footer, documents: documents.len() as u32 })
+}
+
+fn settings() -> IndexSettings {
+    // the default compresses stored fields on a thread of its own
+    IndexSettings { docstore_compress_dedicated_thread: false, ..Default::default() }
+}
+
+/// A whole segment file with the length of its footer and its deleted documents.
+pub type Input = (Vec<u8>, usize, Deleted);
+
+/// Merges segments, leaving out deleted documents. At least one must be left.
+pub fn merge(inputs: Vec<Input>) -> Result<Segment> {
+    let (mut segments, mut alive, mut documents) = (vec![], vec![], 0);
+    for (bytes, footer, deleted) in inputs {
+        let index = Index::open(PackDirectory::whole(bytes, footer)?).map_err(internal)?;
+        segments.extend(index.searchable_segments().map_err(internal)?);
+        let set = deleted.alive();
+        documents += set.num_alive_docs() as u32;
+        alive.push((deleted.count() > 0).then_some(set));
+    }
+    let ram = RamDirectory::create();
+    let index = merge_filtered_segments(&segments, settings(), alive, ram.clone()).map_err(internal)?;
+    drop(segments);
+    let (bytes, footer) = pack::pack(index, ram)?;
+    Ok(Segment { bytes, footer, documents })
 }
 
 #[cfg(test)]
@@ -116,7 +140,7 @@ mod tests {
                 let request = SearchRequest { query: query.into(), filter: filter.clone(), limit: Some(20), at_least: None };
                 let mut search = Search::new(&schema, &request).unwrap();
                 for p in &packed {
-                    search.add(PackDirectory::from_footer(p.bytes.len(), &p.bytes[p.bytes.len() - p.footer..]).unwrap());
+                    search.add(PackDirectory::from_footer(p.bytes.len(), &p.bytes[p.bytes.len() - p.footer..]).unwrap(), Deleted::none(p.documents));
                 }
                 let mut rounds = 0;
                 let found = loop {
@@ -157,6 +181,63 @@ mod tests {
             }
         }
         assert!(hits > 200 && fetches > 100, "the test does too little: {hits} hits, {fetches} fetches");
+    }
+
+    /// Merging must give what indexing only the remaining documents gives, even for equal scores.
+    #[test]
+    fn a_merge_equals_a_fresh_segment() {
+        let schema = schema();
+        let mut documents = documents(1_200);
+        // `id`s in another order than the documents, and many equal texts
+        for (i, d) in documents.iter_mut().enumerate() {
+            d.id = format!("d{:04}", i * 7 % 1_200);
+            if i % 3 == 0 {
+                d.fields = documents_with("w1 w2");
+            }
+        }
+        let mut left = vec![];
+        let mut inputs = vec![];
+        for (n, chunk) in documents.chunks(400).enumerate() {
+            let s = build(&schema, &chunk.iter().collect::<Vec<_>>()).unwrap();
+            let mut deleted = Deleted::none(400);
+            for (i, d) in chunk.iter().enumerate() {
+                match n < 2 && i % 5 == n {
+                    true => {
+                        let dir = PackDirectory::whole(s.bytes.clone(), s.footer).unwrap();
+                        let found = find(&schema, &dir, [d.id.as_str(), "none"].into_iter()).unwrap().unwrap();
+                        assert_eq!(found, [i as u32]);
+                        deleted.insert(found[0]);
+                    }
+                    false => left.push(d),
+                }
+            }
+            inputs.push((s.bytes, s.footer, deleted));
+        }
+        let merged = merge(inputs).unwrap();
+        let fresh = build(&schema, &left).unwrap();
+        assert_eq!(merged.documents as usize, left.len());
+
+        let search = |s: &Segment, query: &str, limit| {
+            let request = SearchRequest { query: query.into(), limit: Some(limit), ..Default::default() };
+            let mut search = Search::new(&schema, &request).unwrap();
+            search.add(PackDirectory::whole(s.bytes.clone(), s.footer).unwrap(), Deleted::none(s.documents));
+            search.run().unwrap().unwrap()
+        };
+        for query in ["", "w1", "w1 w2", "\"w1 w2\"", "w0 w5", "w1 w199*", "owner:o1", "-w1"] {
+            for limit in [1, 10, 100] {
+                let (a, b) = (search(&merged, query, limit), search(&fresh, query, limit));
+                assert_eq!(a, b, "{query}");
+                assert_eq!(a.len(), limit, "{query}");
+            }
+        }
+        let first: Vec<_> = search(&merged, "", 3).into_iter().map(|h| h.id).collect();
+        let mut all: Vec<_> = left.iter().map(|d| d.id.clone()).collect();
+        all.sort();
+        assert_eq!(first, all[..3]);
+    }
+
+    fn documents_with(body: &str) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_value(json!({ "body": body })).unwrap()
     }
 
     #[test]

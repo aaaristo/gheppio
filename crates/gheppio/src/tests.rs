@@ -1,7 +1,8 @@
 //! The tests of step 1 (DESIGN.md, section 13), against Rondine's local runtime.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 
 use rondine::prelude::*;
 use rondine_local::LocalRuntime;
@@ -23,8 +24,29 @@ thread_local! {
     static CRASHED: RefCell<Vec<&'static str>> = const { RefCell::new(vec![]) };
 }
 
-pub fn maybe_crash(name: &'static str) -> Result<()> {
-    let now = CRASH.with_borrow_mut(|c| match c {
+thread_local! {
+    /// For `interrupt`: whether the work has reached its step, and whether it may go on.
+    static REACHED: Cell<bool> = const { Cell::new(false) };
+    static GO_ON: Cell<bool> = const { Cell::new(false) };
+    /// When set, handlers take turns at random steps.
+    static TURNS: RefCell<Option<Random>> = const { RefCell::new(None) };
+}
+tokio::task_local! {
+    /// The step at which this task waits once, until `GO_ON` is set.
+    static WAIT_AT: &'static str;
+}
+
+pub async fn at_step(name: &'static str) -> Result<()> {
+    if WAIT_AT.try_with(|at| *at == name).unwrap_or(false) {
+        REACHED.set(true);
+        while !GO_ON.get() {
+            tokio::task::yield_now().await;
+        }
+    }
+    for _ in 0..TURNS.with_borrow_mut(|t| t.as_mut().map_or(0, |r| r.below(12))) {
+        tokio::task::yield_now().await;
+    }
+    let crash = CRASH.with_borrow_mut(|c| match c {
         Some(Crash::After(0)) => {
             *c = None;
             true
@@ -36,11 +58,25 @@ pub fn maybe_crash(name: &'static str) -> Result<()> {
         Some(Crash::At(at)) => *at == name,
         None => false,
     });
-    if now {
+    if crash {
         CRASHED.with_borrow_mut(|l| l.push(name));
         return Err(Error::internal(format!("test crash at `{name}`")));
     }
     Ok(())
+}
+
+/// Runs `work` up to a step, then `other` to its end, then the rest of `work`.
+async fn interrupt<T>(work: impl Future<Output = T>, at: &'static str, other: impl Future<Output = ()>) -> T {
+    let other = async {
+        while !REACHED.get() {
+            tokio::task::yield_now().await;
+        }
+        other.await;
+        GO_ON.set(true);
+    };
+    REACHED.set(false);
+    GO_ON.set(false);
+    futures::join!(WAIT_AT.scope(at, work), other).0
 }
 
 fn runtime() -> LocalRuntime {
@@ -67,6 +103,38 @@ async fn create(rt: &LocalRuntime) {
 async fn add(rt: &LocalRuntime, docs: &[Value]) -> u64 {
     let res = call(rt, RawRequest::post("/indexes/notes/documents").json(&json!({ "put": docs })), 202).await;
     res.body_json::<Accepted>().unwrap().sequence
+}
+
+async fn change(rt: &LocalRuntime, put: &[Value], delete: &[&str]) -> u64 {
+    let req = json!({ "put": put, "delete": delete });
+    call(rt, RawRequest::post("/indexes/notes/documents").json(&req), 202).await.body_json::<Accepted>().unwrap().sequence
+}
+
+async fn current(rt: &LocalRuntime) -> Manifest {
+    manifest(rt.ctx(), "notes").await.unwrap().1
+}
+
+async fn stored(rt: &LocalRuntime) -> BTreeSet<String> {
+    let list = rt.ctx().bucket::<Files>().list("notes/", None).await.unwrap();
+    assert!(list.cursor.is_none());
+    list.items.into_iter().map(|b| b.key).collect()
+}
+
+/// Exactly the files that the manifest lists.
+fn listed(m: &Manifest) -> BTreeSet<String> {
+    let deletes = m.segments.iter().filter_map(|s| s.deletes.as_ref()).map(|d| deletes_path("notes", d.file));
+    m.segments.iter().map(|s| segment_path("notes", s.id)).chain(deletes).collect()
+}
+
+/// Runs the hourly clean-up when everything unused is old enough.
+async fn clean_up(rt: &LocalRuntime) {
+    rt.advance(2.hours());
+    rt.tick("clean_all").await.unwrap();
+    settle(rt).await;
+}
+
+async fn index(rt: &LocalRuntime) {
+    crate::indexing::run(rt.ctx(), IndexBatches { index: "notes".into() }).await.unwrap();
 }
 
 async fn find(rt: &LocalRuntime, req: Value) -> Vec<Hit> {
@@ -149,8 +217,8 @@ async fn bad_requests_are_refused() {
         call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "fine" }, doc] })), 400).await;
     }
     call(&rt, RawRequest::post(docs).json(&json!({ "put": [] })), 400).await;
-    // not supported yet, so it must not be ignored
-    call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a" }], "delete": ["b"] })), 400).await;
+    call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a" }], "delete": ["b", "a"] })), 400).await;
+    call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a" }], "remove": ["b"] })), 400).await;
     call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a", "body": "x".repeat(1_000_001) }] })), 413).await;
     assert_eq!(info(&rt).await.accepted, 0);
 
@@ -167,6 +235,7 @@ async fn bad_requests_are_refused() {
 }
 
 struct Random(u64);
+
 impl Random {
     fn below(&mut self, n: usize) -> usize {
         self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
@@ -203,12 +272,12 @@ async fn many_segments_search_like_one() {
             texts.insert(id, (title, body, owner));
         }
         add(&many, &docs).await;
-        many.drain().await.unwrap(); // one segment per batch
+        many.drain().await.unwrap(); // a segment per batch, some of them merged later
         everything.extend(docs);
     }
     add(&one, &everything).await;
     one.drain().await.unwrap();
-    assert_eq!((info(&many).await.segments, info(&one).await.segments), (12, 1));
+    assert_eq!((info(&many).await.segments, info(&one).await.segments), (3, 1));
     assert_eq!(info(&many).await.documents as usize, texts.len());
 
     let contains = |words: &[String], phrase: &[String]| words.windows(phrase.len()).any(|w| w == phrase);
@@ -266,29 +335,42 @@ async fn many_segments_search_like_one() {
     assert!(with_hits > 250 && full > 50, "the queries test too little: {with_hits}, {full}");
 }
 
-/// Stops the work after every step in turn. Nothing may be lost, doubled or left behind.
+/// Stops the work after every step in turn, while documents are added, replaced, deleted, merged and
+/// cleaned up. Nothing may be lost, doubled or left behind.
 #[tokio::test]
 async fn a_crash_after_any_step_loses_nothing() {
     let mut steps = BTreeSet::new();
     for n in 0.. {
-        assert!(n < 200, "the steps don't end");
+        assert!(n < 400, "the steps don't end");
         let rt = runtime();
         create(&rt).await;
         CRASHED.take();
         CRASH.set(Some(Crash::After(n)));
-        let mut expected = vec![];
-        for b in 0..3 {
-            let docs = [json!({ "id": format!("a{b}"), "body": "kestrel" }), json!({ "id": format!("b{b}"), "body": "kestrel" })];
-            let res = rt.call(RawRequest::post("/indexes/notes/documents").json(&json!({ "put": docs }))).await;
-            // what was not accepted must not appear
+        let mut expected = BTreeSet::new();
+        for b in 0..7 {
+            let put = [json!({ "id": format!("a{b}"), "body": "kestrel" }), json!({ "id": "same", "body": format!("kestrel v{b}") })];
+            let gone = format!("a{}", (b - 2).max(0));
+            let delete = if b >= 2 { vec![&gone] } else { vec![] };
+            let req = json!({ "put": put, "delete": delete });
+            let res = rt.call(RawRequest::post("/indexes/notes/documents").json(&req)).await;
+            // what was not accepted must have no effect
             if res.status.as_u16() == 202 {
-                expected.extend([format!("a{b}"), format!("b{b}")]);
+                expected.insert(format!("a{b}"));
+                expected.insert(format!("same v{b}"));
+                if b > 0 {
+                    expected.retain(|e| *e == format!("same v{b}") || !e.starts_with("same"));
+                }
+                if b >= 2 {
+                    expected.remove(&gone);
+                }
             }
-            if b == 1 {
-                rt.drain().await.unwrap();
+            if b % 3 != 0 {
+                let _ = rt.drain().await;
             }
         }
         settle(&rt).await;
+        clean_up(&rt).await;
+        clean_up(&rt).await; // after a crash in the first one
         let crashed = CRASHED.take();
         let Some(at) = crashed.first() else {
             assert!(CRASH.take().is_some());
@@ -296,20 +378,35 @@ async fn a_crash_after_any_step_loses_nothing() {
         };
         steps.insert(*at);
 
-        let mut found = ids(&rt, "kestrel").await;
-        found.sort();
-        expected.sort();
+        let mut found = BTreeSet::new();
+        for id in ids(&rt, "kestrel").await {
+            let name = match id.as_str() {
+                "same" => {
+                    let mut versions = vec![];
+                    for b in 0..7 {
+                        if ids(&rt, &format!("v{b}")).await == ["same"] {
+                            versions.push(b);
+                        }
+                    }
+                    assert_eq!(versions.len(), 1, "after a crash at step {n}, `{at}`");
+                    format!("same v{}", versions[0])
+                }
+                _ => id,
+            };
+            assert!(found.insert(name), "doubled after a crash at step {n}, `{at}`");
+        }
         assert_eq!(found, expected, "after a crash at step {n}, `{at}`");
         let i = info(&rt).await;
         assert_eq!((i.applied, i.set_aside.len(), rt.dead_letters().unwrap().len()), (i.accepted, 0, 0), "{at}");
-        let ctx = rt.ctx();
-        let rows = ctx.table::<Record>().query(Record::partition(&"notes".to_string())).sort_key(SortKey::begins_with(BATCH_PREFIX)).await.unwrap();
-        assert!(rows.items.is_empty(), "{at}");
-        let files = ctx.bucket::<Files>().list("notes/batches/", None).await.unwrap().items.len();
-        assert_eq!(files, (*at == "accept: file written") as usize, "{at}");
+        assert_eq!(i.documents as usize, expected.len(), "{at}");
+        assert_eq!(stored(&rt).await, listed(&current(&rt).await), "after a crash at step {n}, `{at}`");
+        let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).await.unwrap();
+        let rows: Vec<_> = rows.items.iter().map(|r| r.item.as_str()).filter(|i| *i != TRIAL).collect();
+        assert_eq!(rows, [COUNTER, MANIFEST], "{at}");
     }
-    let all = ["accept: file written", "clean up: file deleted", "index: manifest replaced", "index: segment built",
-        "index: segment uploaded", "index: started", "index: try noted"];
+    let all = ["accept: file written", "clean up: abandoned file deleted", "clean up: file deleted", "clean up: retired files deleted",
+        "index: deletes uploaded", "index: manifest replaced", "index: segment built", "index: segment uploaded", "index: started",
+        "index: try noted", "merge: manifest replaced", "merge: segment built", "merge: segment uploaded"];
     assert_eq!(steps, BTreeSet::from(all));
 }
 
@@ -355,20 +452,197 @@ async fn a_lost_message_strands_nothing() {
     assert_eq!(find(&rt, json!({ "query": "kestrel", "at_least": n })).await.len(), 1);
 }
 
+/// Several messages for one index are normal, and must not make a healthy batch look bad.
 #[tokio::test]
-async fn indexers_at_the_same_time_do_not_double() {
-    let rt = LocalRuntime::builder(crate::app()).chaos(true).build().unwrap();
+async fn many_handlers_do_not_use_up_the_tries() {
+    let rt = runtime();
     create(&rt).await;
-    let msg = || IndexBatches { index: "notes".into() };
-    let handle = |ctx: Ctx| async move { crate::indexing::run(&ctx, msg()).await };
-    for b in 0..6 {
-        let docs: Vec<_> = (0..5).map(|i| json!({ "id": format!("d{b}{i}"), "body": "kestrel" })).collect();
-        let (_, x, y, z) = futures::join!(add(&rt, &docs), handle(rt.ctx().clone()), handle(rt.ctx().clone()), handle(rt.ctx().clone()));
-        x.and(y).and(z).unwrap();
+    CRASH.set(Some(Crash::At("index: segment built")));
+    add(&rt, &[json!({ "id": "n1", "body": "kestrel" })]).await;
+    for _ in 0..20 {
+        assert!(crate::indexing::run(rt.ctx(), IndexBatches { index: "notes".into() }).await.is_err());
     }
-    let (x, y) = futures::join!(handle(rt.ctx().clone()), handle(rt.ctx().clone()));
-    x.and(y).unwrap();
-    let found = ids(&rt, "kestrel").await;
-    assert_eq!((found.len(), found.iter().collect::<BTreeSet<_>>().len()), (30, 30));
-    assert_eq!(info(&rt).await.documents, 30);
+    CRASH.take();
+    settle(&rt).await;
+    let i = info(&rt).await;
+    assert_eq!((i.applied, i.set_aside, i.documents), (1, vec![], 1));
+}
+
+/// Random changes while indexers, mergers and clean-ups run at the same time.
+#[tokio::test]
+async fn races_always_end_in_the_right_version() {
+    for seed in 0..12 {
+        let rt = LocalRuntime::builder(crate::app()).chaos(true).build().unwrap();
+        create(&rt).await;
+        let mut r = Random(seed);
+        TURNS.set(Some(Random(seed + 1000)));
+        let mut expected: BTreeMap<String, usize> = BTreeMap::new();
+        for round in 0..25 {
+            let mut put = BTreeMap::new();
+            for _ in 0..r.below(5) {
+                put.insert(format!("d{}", r.below(30)), ());
+            }
+            let delete: BTreeSet<_> = (0..1 + r.below(3)).map(|_| format!("d{}", r.below(30))).filter(|d| !put.contains_key(d)).collect();
+            if put.is_empty() && delete.is_empty() {
+                continue;
+            }
+            let docs: Vec<_> = put.keys().map(|id| json!({ "id": id, "title": format!("r{round}"), "body": "kestrel" })).collect();
+            let run = |ctx: Ctx| async move { crate::indexing::run(&ctx, IndexBatches { index: "notes".into() }).await };
+            let merge = |ctx: Ctx| async move { crate::upkeep::merge(&ctx, "notes").await };
+            let clean = |ctx: Ctx| async move { crate::upkeep::clean(&ctx, "notes").await };
+            let delete_list: Vec<_> = delete.iter().map(String::as_str).collect();
+            let c = || rt.ctx().clone();
+            let (_, a, b, d, e, f) = futures::join!(change(&rt, &docs, &delete_list), run(c()), merge(c()), run(c()), merge(c()), clean(c()));
+            a.and(b).and(d).and(e).and(f).unwrap();
+            expected.extend(put.into_keys().map(|id| (id, round)));
+            delete.iter().for_each(|id| _ = expected.remove(id));
+        }
+        rt.drain().await.unwrap();
+        TURNS.set(None);
+        let found: Vec<_> = find(&rt, json!({ "limit": 100 })).await.into_iter().map(|h| (h.id, h.fields["title"].clone())).collect();
+        let mut wanted: Vec<_> = expected.into_iter().map(|(id, n)| (id, json!(format!("r{n}")))).collect();
+        wanted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(found, wanted, "seed {seed}");
+        let i = info(&rt).await;
+        assert_eq!((i.documents as usize, i.set_aside.len()), (wanted.len(), 0), "seed {seed}");
+        assert!(rt.dead_letters().unwrap().is_empty());
+    }
+}
+
+/// A merge that finishes after a batch deleted some of its documents.
+#[tokio::test]
+async fn deletes_during_a_merge_are_kept() {
+    let rt = runtime();
+    create(&rt).await;
+    CRASH.set(Some(Crash::At("merge: segment built")));
+    for b in 0..4 {
+        add(&rt, &[json!({ "id": format!("a{b}"), "body": "kestrel" }), json!({ "id": format!("b{b}"), "body": "kestrel" })]).await;
+        let _ = rt.drain().await;
+    }
+    CRASH.take();
+    assert_eq!(info(&rt).await.segments, 4);
+    interrupt(crate::upkeep::merge(rt.ctx(), "notes"), "merge: segment uploaded", async {
+        change(&rt, &[json!({ "id": "a1", "body": "swallow" })], &["b2"]).await;
+        index(&rt).await;
+    })
+    .await
+    .unwrap();
+    let m = current(&rt).await;
+    assert_eq!(m.segments.iter().map(|s| (s.documents, s.deleted())).collect::<Vec<_>>(), [(1, 0), (8, 2)]);
+    assert_eq!(ids(&rt, "kestrel").await, ["a0", "a2", "a3", "b0", "b1", "b3"]);
+    assert_eq!(ids(&rt, "swallow").await, ["a1"]);
+}
+
+#[tokio::test]
+async fn an_old_version_stays_searchable_for_an_hour() {
+    let rt = runtime();
+    create(&rt).await;
+    add(&rt, &[json!({ "id": "n1", "body": "kestrel" }), json!({ "id": "n2", "body": "kestrel" })]).await;
+    rt.drain().await.unwrap();
+    change(&rt, &[], &["n2"]).await;
+    rt.drain().await.unwrap();
+    let old = current(&rt).await;
+    // what counts is when a file was unlisted, not its age
+    settle(&rt).await;
+    rt.advance(2.hours());
+    for b in 0..5 {
+        change(&rt, &[json!({ "id": format!("m{b}"), "body": "kestrel" })], &["n1"]).await;
+        rt.drain().await.unwrap();
+    }
+    assert!(listed(&old).is_disjoint(&listed(&current(&rt).await)));
+    let request = serde_json::from_value(json!({ "query": "kestrel" })).unwrap();
+    let search = || async { crate::searching::search(rt.ctx(), "notes", &old, &request).await.map(|h| h.len()) };
+
+    rt.advance(50.minutes());
+    rt.tick("clean_all").await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(search().await.unwrap(), 1);
+    clean_up(&rt).await;
+    assert!(search().await.is_err());
+    assert_eq!(stored(&rt).await, listed(&current(&rt).await));
+    assert_eq!(ids(&rt, "kestrel").await.len(), 5);
+}
+
+/// A merge can win against an indexer many times. That says nothing about the batch either.
+#[tokio::test]
+async fn a_lost_race_does_not_count_as_a_try() {
+    let rt = runtime();
+    create(&rt).await;
+    CRASH.set(Some(Crash::At("merge: segment built")));
+    for b in 0..4 {
+        add(&rt, &[json!({ "id": format!("a{b}"), "body": "kestrel" })]).await;
+        let _ = rt.drain().await;
+    }
+    CRASH.take();
+    add(&rt, &[json!({ "id": "last", "body": "kestrel" })]).await;
+    interrupt(index(&rt), "index: segment uploaded", async {
+        crate::upkeep::merge(rt.ctx(), "notes").await.unwrap();
+        rt.advance(40.seconds());
+    })
+    .await;
+    assert_eq!(ids(&rt, "kestrel").await.len(), 5);
+    let trial = rt.ctx().table::<Record>().get(&Record::item("notes", TRIAL)).await.unwrap().unwrap();
+    assert!(matches!(trial.data, Data::Trial(Trial { sequence: 5, tries: 1, .. })), "{:?}", trial.data);
+}
+
+/// Clean-up between uploading a file and listing it.
+#[tokio::test]
+async fn clean_up_keeps_files_that_are_about_to_be_used() {
+    let rt = runtime();
+    create(&rt).await;
+    add(&rt, &[json!({ "id": "n1", "body": "kestrel" })]).await;
+    interrupt(index(&rt), "index: segment uploaded", async { crate::upkeep::clean(rt.ctx(), "notes").await.unwrap() }).await;
+    assert_eq!(ids(&rt, "kestrel").await, ["n1"]);
+}
+
+/// Merged segments may be old, but searches that began before the merge still read them.
+#[tokio::test]
+async fn merged_segments_stay_for_an_hour() {
+    let rt = runtime();
+    create(&rt).await;
+    CRASH.set(Some(Crash::At("merge: segment built")));
+    for b in 0..4 {
+        add(&rt, &[json!({ "id": format!("a{b}"), "body": "kestrel" })]).await;
+        settle(&rt).await;
+    }
+    CRASH.take();
+    let old = current(&rt).await;
+    rt.advance(5.hours());
+    crate::upkeep::merge(rt.ctx(), "notes").await.unwrap();
+    assert_eq!((old.segments.len(), info(&rt).await.segments), (4, 1));
+
+    rt.advance(50.minutes());
+    crate::upkeep::clean(rt.ctx(), "notes").await.unwrap();
+    assert!(stored(&rt).await.is_superset(&listed(&old)));
+    rt.advance(20.minutes());
+    crate::upkeep::clean(rt.ctx(), "notes").await.unwrap();
+    assert_eq!(stored(&rt).await, listed(&current(&rt).await));
+}
+
+/// Another app may deliver a call again after newer changes.
+#[tokio::test]
+async fn a_repeated_call_changes_nothing() {
+    let rt = runtime();
+    create(&rt).await;
+    let send = |id: &'static str, version: &'static str| {
+        let req = json!({ "put": [{ "id": "n1", "body": version }] });
+        rt.call(RawRequest::post("/indexes/notes/documents").header("rondine-call-id", id).json(&req))
+    };
+    let sequence = |r: RawResponse| r.body_json::<Accepted>().unwrap().sequence;
+    // the same call twice at once, while others are accepted
+    TURNS.set(Some(Random(3)));
+    let (a, b, c) = futures::join!(send("one", "old"), send("one", "old"), send("two", "other"));
+    TURNS.set(None);
+    let (a, b, c) = (sequence(a), sequence(b), sequence(c));
+    assert_eq!((a, a + c), (b, 3));
+    assert_eq!(sequence(send("three", "new").await), 3);
+    assert_eq!(sequence(send("one", "old").await), a);
+    rt.drain().await.unwrap();
+    assert_eq!((ids(&rt, "new").await.len(), ids(&rt, "old").await.len(), info(&rt).await.accepted), (1, 0, 3));
+    assert_eq!(send("", "x").await.status.as_u16(), 400);
+
+    clean_up(&rt).await;
+    let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).sort_key(SortKey::begins_with(CALL_PREFIX)).await.unwrap();
+    assert!(rows.items.is_empty());
+    assert_eq!(stored(&rt).await, listed(&current(&rt).await));
 }

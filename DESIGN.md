@@ -1,6 +1,6 @@
 # Gheppio design
 
-Status: draft, 2026-12-27. Nothing is built yet. Code samples are sketches, not a final API, and
+Status: draft, 2026-12-28. Only the step 0 experiment exists (section 14). Code samples are sketches, not a final API, and
 the sizes marked "to measure" are starting guesses.
 
 ## 1. Summary
@@ -19,7 +19,8 @@ collections, without running or paying for a search cluster.
 
 1. An accepted document is never lost, and becomes searchable within seconds.
 2. A search sees one consistent version of the index, even while it is being updated.
-3. The same documents and query give the same results in the same order on every cloud.
+3. The same index version and query give the same results in the same order on every cloud, except
+   that hits with almost equal scores may swap places (section 6).
 4. No compute cost while idle. Only storage is paid for.
 5. Everything can be tested locally, without a cloud account.
 
@@ -85,12 +86,13 @@ it can be atomic.
 
 **The manifest is one document** because Rondine batches are limited to 25 operations and documents to
 400 KB. Replacing one document is always atomic, however many segments change, and a search needs
-only one table read to get a consistent view. At about 200 bytes per segment, it has room for far
+only one table read to get a consistent view. Each segment's entry includes
+the size of its file and footer. At about 200 bytes per segment, it has room for far
 more segments than a search should ever open.
 
 **One file per segment.** Tantivy writes several files per segment. We pack them into one, with a
-footer that says where each part is, plus the small parts every search needs. `get_last` fetches the
-footer in one request.
+footer that says where each part is, plus the small parts every search needs. The
+manifest stores the footer's length, so `get_last` fetches exactly the footer in one request.
 
 ## 5. Adding documents
 
@@ -180,6 +182,10 @@ with asynchronous reads that may help.
 happen to be split up. Deleted documents still count in the statistics until a merge removes them.
 Equal scores are ordered by `id`.
 
+Scores can differ in the last digit between platforms, because BM25 uses a logarithm that each
+platform's maths library rounds slightly differently. Two clouds with the same documents can also
+have merged at different times, which changes the statistics while deleted documents still count.
+
 **Limits per search** (to measure): 100 results, 10 terms, 1,000 matches for one `prefix*`, and a byte
 budget. A search that exceeds the budget fails with a clear error and never returns partial results
 silently.
@@ -190,8 +196,12 @@ Many small segments make searches slow, so background work merges them, with the
 manifest replacement as indexing. If the manifest changed meanwhile, a merge can still be kept when
 its input segments are all still listed and their `deletes` files are the same.
 
-- **Size cap.** Rondine uploads a file from memory, and Cloudflare Workers have 128 MB. The first cap
-  is 32 MB per segment (to measure), so a 1 GB index has about 32 segments.
+- **Size cap.** Rondine uploads a file from memory, and Cloudflare Workers have 128 MB. In step 0,
+  merging into a 19 MB segment took about 72 MB, before packing it into one file and without
+  JavaScript's own copies. The first cap is 16 MB per segment (to measure on Cloudflare), so a 1 GB
+  index has about 64 segments. Packing must write in pieces instead of copying the whole segment.
+- **Merge early.** In step 0, merging 32 small segments into 4 cut the storage requests of a typical
+  search from 120-163 to 39-44.
 - **Retired files.** When a manifest replacement stops listing a segment or `deletes` file, the same
   replacement adds it to `retired` with the current time. Clean-up deletes it once it has been there
   for an hour, then removes the entry. The hour counts from when the file was unlisted, not from when
@@ -230,7 +240,7 @@ large for a Worker. They aren't in the first version.
 |---|---|---|
 | A real deployment on each cloud | Never done yet | Local only |
 | A portable time limit for message handlers | Merges must know how long they have | Small merges |
-| Uploading a file in parts | Segments larger than memory | 32 MB cap |
+| Uploading a file in parts | Segments larger than memory | 16 MB cap |
 | Deploying a saved build (`--artifact`) | Users want a tested release | Build from source |
 
 Also to check: that reading a batch right after its change event always finds it on every cloud, and
@@ -257,8 +267,9 @@ natural first user.
   ordinary in-memory Tantivy index.
 - **Crash everywhere.** Stop the indexer after every step and restart: no document lost or doubled.
 - **Races.** Two indexers and a merge at once, always ending in a valid manifest.
-- **Same results everywhere.** One set of documents and queries runs on every target.
-- **Measurements.** Requests, bytes, time and memory per search, for 1, 8 and 32 segments.
+- **Same results everywhere.** One set of documents and queries runs on every target,
+  allowing for the last digit of scores.
+- **Measurements.** Requests, bytes, time and memory per search, for 1, 8, 32 and 64 segments.
 
 ## 14. Plan
 
@@ -280,6 +291,10 @@ natural first user.
 If only merging fails, lower the segment size cap. If only check 4 is too slow, try a Durable Object
 cache (section 15).
 
+**Result so far (2026-12-28):** all four work with unpatched Tantivy 0.27 in Cloudflare's local
+runtime; see [`experiments/tantivy-wasm`](experiments/tantivy-wasm/README.md). Still open: the same
+on Cloudflare itself, with real R2 delays, memory and CPU limits, and warm searches.
+
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 
 1. index and search with a simpler format of our own, which is more work and has fewer features;
@@ -289,7 +304,7 @@ cache (section 15).
 
 | Risk | Response |
 |---|---|
-| Tantivy doesn't run in WebAssembly. Its request for support (#541) is still open | Step 0, before anything else |
+| Tantivy doesn't officially support WebAssembly (#541 is still open), so an upgrade could break it | It works unpatched in step 0. Pin the version and run the Worker tests on every upgrade |
 | Too slow because of many storage requests | One file per segment, cached footers, fewer segments |
 | Still too slow on Cloudflare, where memory is small | Keep the block cache in a Durable Object's SQLite, so it survives between requests. Needs an addition to Rondine; doesn't help with the 128 MB limit or WebAssembly |
 | Many tiny segments from frequent small writes | Index waiting batches together; merge early |

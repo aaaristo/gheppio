@@ -1,0 +1,304 @@
+# Gheppio design
+
+Status: draft, 2026-12-27. Nothing is built yet. Code samples are sketches, not a final API, and
+the sizes marked "to measure" are starting guesses.
+
+## 1. Summary
+
+Gheppio is a full-text search service. Applications send it JSON documents over HTTP and search
+them by words, phrases and filters. The index lives in object storage as read-only files, and
+functions read only the parts each search needs. Nothing runs between requests.
+
+It is a [Rondine](https://github.com/aaaristo/rondine) app, so the same code runs on AWS, Azure,
+Google Cloud, Cloudflare or locally, using each cloud's own serverless services.
+
+**For whom:** developers who need better search than a database offers, for small and medium
+collections, without running or paying for a search cluster.
+
+### Goals
+
+1. An accepted document is never lost, and becomes searchable within seconds.
+2. A search sees one consistent version of the index, even while it is being updated.
+3. The same documents and query give the same results in the same order on every cloud.
+4. No compute cost while idle. Only storage is paid for.
+5. Everything can be tested locally, without a cloud account.
+
+### Not in the first version
+
+- Search-as-you-type speed. Object storage is too slow for a guaranteed few milliseconds.
+- Analytics and aggregations over large result sets
+- Vector search (section 12)
+- One index shared by several clouds (section 11)
+- Very large indexes. The first target is 1 GB of index files per index (to measure).
+
+## 2. Concepts
+
+| Term | Meaning |
+|---|---|
+| **Index** | A named collection with a schema, such as `notes` |
+| **Document** | A JSON object with an `id`. Sending the same `id` again replaces it |
+| **Passage** | A document that is one part of a larger one, named by its `parent` field (section 5) |
+| **Batch** | Documents accepted by one request, waiting to be indexed. Has a sequence number |
+| **Segment** | A read-only index file holding some of the documents |
+| **Manifest** | One table document per index listing its current segments. This *is* the index version |
+
+## 3. What it looks like
+
+```http
+PUT /indexes/notes
+{ "fields": {
+    "title": { "type": "text", "boost": 2, "stored": true },
+    "body":  { "type": "text" },
+    "owner": { "type": "keyword" },
+    "created": { "type": "date", "sortable": true } } }
+
+POST /indexes/notes/documents
+{ "put": [{ "id": "n1", "title": "Kestrels", "body": "They hover while hunting" }],
+  "delete": ["n0"] }
+→ 202 { "sequence": 418 }
+
+POST /indexes/notes/search
+{ "query": "hover hunting", "filter": { "owner": "ada" }, "limit": 10, "at_least": 418 }
+→ 200 { "sequence": 418, "hits": [{ "id": "n1", "score": 3.1, "title": "Kestrels" }] }
+```
+
+- `query` accepts words, `"phrases"`, `prefix*`, `-excluded` and `field:word`.
+- `at_least` is for reading your own writes: the search waits a few seconds for that batch to be
+  indexed, then answers `409` if it still isn't.
+- `parent` is a reserved, optional document field: the id of the larger document this one is part of.
+- A document can have at most 1 MB of text (to measure). A larger one is refused with `413` and a
+  message that points to passages. Nothing from that request is accepted.
+
+## 4. Storage
+
+One Rondine table and one bucket. Everything about an index shares a table partition, so changes to
+it can be atomic.
+
+| Where | Key | Content |
+|---|---|---|
+| Table | `{index}` / `manifest` | Schema, segment list, `applied` (last indexed sequence), `retired` files (section 7), format version |
+| Table | `{index}` / `counter` | Last sequence number given out |
+| Table | `{index}` / `batch#{sequence}` | Pointer to a batch file |
+| Bucket | `{index}/batches/{id}` | Documents waiting to be indexed |
+| Bucket | `{index}/segments/{id}` | One segment, never modified |
+| Bucket | `{index}/deletes/{id}` | Which documents of a segment are no longer valid |
+
+**The manifest is one document** because Rondine batches are limited to 25 operations and documents to
+400 KB. Replacing one document is always atomic, however many segments change, and a search needs
+only one table read to get a consistent view. At about 200 bytes per segment, it has room for far
+more segments than a search should ever open.
+
+**One file per segment.** Tantivy writes several files per segment. We pack them into one, with a
+footer that says where each part is, plus the small parts every search needs. `get_last` fetches the
+footer in one request.
+
+## 5. Adding documents
+
+**Accepting (in the request):**
+
+1. Check the API key, the schema and the sizes.
+2. Write the documents to a batch file in the bucket.
+3. In one table batch: increase `counter` and insert `batch#{sequence}`.
+4. Answer `202` with the sequence.
+
+The document is accepted at step 3. A crash before that leaves only an unused file, which clean-up
+removes. Queue messages are limited to 64 KB, so they never carry documents.
+
+**Indexing (in the background):** the table's change handler sees the new batch and queues an
+"index this" message. The handler of that message:
+
+1. Reads the manifest and the batches after `applied`, in order, up to a size limit.
+2. Builds one segment from them. When an `id` occurs twice, the highest sequence wins.
+3. Finds older versions of those `id`s in existing segments and writes new `deletes` files.
+4. Uploads the files, then replaces the manifest **only if it hasn't changed** since step 1.
+
+If two handlers work at once, one manifest replacement fails; its files are discarded and it starts
+again. The conditional replace makes this correct. A short lease on the index can be added to avoid
+wasted work, but nothing depends on it. A repeated message finds nothing after `applied` and stops.
+
+**A lost message must not strand a batch.** A schedule looks for indexes with old waiting batches and
+queues them again.
+
+**Cost of replacing documents.** Step 3 looks up every incoming `id` in every segment. A small filter
+in each segment footer rules out most segments without reading more. Indexes that only ever add
+documents can turn replacing off and skip this step.
+
+**Write rate.** Every accepted batch updates the same `counter` document. Firestore's guidance has
+long been about one sustained write per second to a single document (check the current figure), so
+clients should send documents in groups. If that's too slow, an index can later be split into
+shards, each with its own partition.
+
+### Large documents
+
+A document is held in memory while it is indexed and can't be split across segments, so its size must
+be limited. Larger texts are split into **passages**, such as sections or pages. Each passage is an
+ordinary document with its own `id` and the same `parent`:
+
+```json
+{ "id": "book7#12", "parent": "book7", "title": "Migration", "body": "..." }
+```
+
+The size of the whole text is then limited only by the size of the index. Results also improve: a
+hit points to a passage, not to a whole book.
+
+| When | What |
+|---|---|
+| First version | The size limit. `parent` is indexed as a keyword from the start, so later steps need no rebuild. Applications split texts themselves and can filter by `parent` |
+| Next | Search results grouped by `parent`, each with its best passage. Delete all passages of a `parent` |
+| Later | Upload a very large text straight to the bucket, and Gheppio splits it in the background |
+
+**What splitting costs.** Words in different passages don't match together, and a phrase across a
+boundary is missed unless passages overlap a little.
+
+**The background split must stay atomic.** One text can fill several segments and take several
+function runs. Its segments are listed in the manifest together, in one replacement that also retires
+the old passages, so a search never sees half a document. Until then, a table row must refer to the
+unfinished files, or clean-up would delete them as abandoned (section 7).
+
+## 6. Searching
+
+1. Read the manifest. This fixes the version for the whole search.
+2. Fetch the segment footers. They never change, so each running instance keeps them in memory.
+3. Run the query on the blocks already in memory. If any are missing, fetch them in parallel and run
+   it again, until nothing is missing.
+4. Combine the best results of all segments.
+5. Fetch stored fields for the final hits only.
+
+**Run, fetch what's missing, run again.** Tantivy reads files with ordinary blocking calls, while
+Rondine's buckets are asynchronous and a Cloudflare Worker can't block. So Tantivy reads only from a
+**block cache** in memory. A missing block stops that segment's run and is noted; the fetch happens
+outside Tantivy. Some reads depend on earlier ones (the term dictionary says where the matches are),
+so a cold search needs several rounds. To keep them few, we fetch the parts we can predict before the
+first run. Blocks used by a search stay in memory until it ends, so every round makes progress.
+
+The cache is a small interface, the same on every cloud. The first version keeps blocks in memory. A
+cache that survives between requests can be added behind it without changing the search code or the
+file format. Quickwit also separates fetching from computing, and Tantivy has a `quickwit` feature
+with asynchronous reads that may help.
+
+**Ranking** is BM25 with word statistics from all segments, so results don't depend on how documents
+happen to be split up. Deleted documents still count in the statistics until a merge removes them.
+Equal scores are ordered by `id`.
+
+**Limits per search** (to measure): 100 results, 10 terms, 1,000 matches for one `prefix*`, and a byte
+budget. A search that exceeds the budget fails with a clear error and never returns partial results
+silently.
+
+## 7. Merging and clean-up
+
+Many small segments make searches slow, so background work merges them, with the same conditional
+manifest replacement as indexing. If the manifest changed meanwhile, a merge can still be kept when
+its input segments are all still listed and their `deletes` files are the same.
+
+- **Size cap.** Rondine uploads a file from memory, and Cloudflare Workers have 128 MB. The first cap
+  is 32 MB per segment (to measure), so a 1 GB index has about 32 segments.
+- **Retired files.** When a manifest replacement stops listing a segment or `deletes` file, the same
+  replacement adds it to `retired` with the current time. Clean-up deletes it once it has been there
+  for an hour, then removes the entry. The hour counts from when the file was unlisted, not from when
+  it was created, so searches that started on an older version can finish.
+- **Indexed batches.** Once the manifest's `applied` covers a batch, its `batch#` row is removed.
+  Clean-up removes any such rows left behind by a crash.
+- **Abandoned files.** Clean-up also deletes files left by crashes and lost races: those at least an
+  hour old that no manifest entry (current or retired) and no `batch#` row refers to. It lists the
+  files first and reads the manifest and rows afterwards, so a file committed in between is kept. A
+  waiting batch is never deleted, however long indexing has been stalled.
+
+## 8. Text processing
+
+Text is split at Unicode word boundaries, lowercased and stripped of accents. Language-specific word
+endings (*hunt*, *hunting*) are optional per field, because the wrong language makes results worse.
+
+The schema stores the version of these rules. Queries must use the rules the index was built with, so
+a new version means rebuilding the index and then switching to it.
+
+Languages written without spaces, such as Chinese and Japanese, need a dictionary that may be too
+large for a Worker. They aren't in the first version.
+
+## 9. Security
+
+- API keys are stored as hashes and allow `search`, `write` or `admin` on named indexes.
+- A search key can carry a **fixed filter**, such as `owner = ada`, that the caller can't remove. This
+  is how one index can serve several customers.
+- Indexes that must be strictly separated should be separate indexes, not one index with filters.
+- Queries and documents are never logged. They can contain personal data.
+- Deleted text stays in old files until a merge and clean-up. An admin action forces both, for
+  deletion requests with a legal deadline.
+
+## 10. What Rondine needs first
+
+| Gap | Why | Until then |
+|---|---|---|
+| A real deployment on each cloud | Never done yet | Local only |
+| A portable time limit for message handlers | Merges must know how long they have | Small merges |
+| Uploading a file in parts | Segments larger than memory | 32 MB cap |
+| Deploying a saved build (`--artifact`) | Users want a tested release | Build from source |
+
+Also to check: that reading a batch right after its change event always finds it on every cloud, and
+that an app may keep a cache in memory between requests.
+
+## 11. More than one cloud
+
+At first, "multi-cloud" means the same service can run on any cloud. Each deployment has its own
+index, and an application that wants two sends its documents to both.
+
+Copying is a natural next step. Segments never change, so a second cloud can copy the files and then
+the manifest, in that order, and always has a complete version. One deployment accepts writes and the
+others only search. This needs copying between clouds, which Rondine doesn't have yet.
+
+## 12. Later: vector search
+
+Vectors could be stored in the same segments and combined with text ranking. Creating them needs a
+model, so it depends on the model bindings planned for Stormo. Stormo's memory search would be a
+natural first user.
+
+## 13. Testing
+
+- **Compare with plain Tantivy.** Random documents, updates and queries must give the same hits as one
+  ordinary in-memory Tantivy index.
+- **Crash everywhere.** Stop the indexer after every step and restart: no document lost or doubled.
+- **Races.** Two indexers and a merge at once, always ending in a valid manifest.
+- **Same results everywhere.** One set of documents and queries runs on every target.
+- **Measurements.** Requests, bytes, time and memory per search, for 1, 8 and 32 segments.
+
+## 14. Plan
+
+| Step | Result | Done when |
+|---|---|---|
+| **0. Experiment** | Tantivy segments built, merged and searched by partial reads from a bucket | Works locally **and** in a plain Cloudflare Worker within 128 MB |
+| 1. Core | Add documents, index, search, locally | Comparison and crash tests pass |
+| 2. Updates | Replace, delete, merge, clean up | Race tests pass |
+| 3. Service | API keys, fixed filters, limits | Usable by an app over HTTP |
+| 4. Clouds | AWS first, then Cloudflare, Azure and Google Cloud | Same results on each, costs measured |
+
+**Step 0 checks**, in a plain Worker, with an unpatched Tantivy first:
+
+1. Compile Tantivy to WebAssembly and search one segment through the block cache.
+2. Build a segment without threads.
+3. Merge segments, and find the largest result that fits in memory.
+4. Search 32 segments, cold and warm, counting rounds, requests, bytes and time.
+
+If only merging fails, lower the segment size cap. If only check 4 is too slow, try a Durable Object
+cache (section 15).
+
+**Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
+
+1. index and search with a simpler format of our own, which is more work and has fewer features;
+2. leave Cloudflare out at first, giving up one of Rondine's promises.
+
+## 15. Risks
+
+| Risk | Response |
+|---|---|
+| Tantivy doesn't run in WebAssembly. Its request for support (#541) is still open | Step 0, before anything else |
+| Too slow because of many storage requests | One file per segment, cached footers, fewer segments |
+| Still too slow on Cloudflare, where memory is small | Keep the block cache in a Durable Object's SQLite, so it survives between requests. Needs an addition to Rondine; doesn't help with the 128 MB limit or WebAssembly |
+| Many tiny segments from frequent small writes | Index waiting batches together; merge early |
+| Tantivy changes its file format | Pin the version; store it in the manifest; test upgrades |
+| Storage request charges exceed the savings on busy indexes | Measure; publish the point where a server is cheaper |
+
+## 16. Open questions
+
+1. Is Gheppio only a service, or also a library that a Rondine app can include and call directly?
+2. What is the first real use: Stormo's memory, documentation search, or something else?
+3. Is leaving out Cloudflare acceptable if step 0 fails there?
+4. Which languages matter first?

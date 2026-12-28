@@ -1,0 +1,10 @@
+[package]
+name = "gheppio"
+description = "Full-text search that runs on any cloud and costs nothing in compute while idle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rondine.workspace = true

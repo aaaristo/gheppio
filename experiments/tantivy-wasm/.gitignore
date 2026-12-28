@@ -4,3 +4,4 @@
 /pkg
 /.wrangler
 /expected.json
+/.dev.vars

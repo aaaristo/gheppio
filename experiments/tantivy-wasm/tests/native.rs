@@ -32,7 +32,7 @@ fn block_cache_equals_plain_tantivy() {
         let hs: Vec<_> = (0..4).map(|w| sc.spawn(move || {
             (0..segments).filter(|i| i % 4 == w).map(|i| {
                 let (ix, ram) = build(i * docs, (i + 1) * docs).unwrap();
-                (i, pack(&ix, &ram).unwrap())
+                (i, pack(&ix, &ram).unwrap().iter().flat_map(|p| p.to_vec()).collect())
             }).collect::<Vec<_>>()
         })).collect();
         let mut v: Vec<_> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();

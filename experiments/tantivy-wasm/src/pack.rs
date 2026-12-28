@@ -31,8 +31,9 @@ struct Cache {
 pub struct PackDirectory {
     files: Arc<BTreeMap<PathBuf, Range<usize>>>,
     meta: Arc<Vec<u8>>,
-    /// The whole file, when it is in memory anyway (merging).
-    whole: Option<OwnedBytes>,
+    /// The whole data, when it is in memory anyway: pieces and where they start. No file of the
+    /// segment is split over two pieces.
+    whole: Option<Arc<Vec<(usize, OwnedBytes)>>>,
     cache: Arc<Mutex<Cache>>,
     data_len: usize,
 }
@@ -43,9 +44,11 @@ impl std::fmt::Debug for PackDirectory {
 
 fn bad(m: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, m) }
 
-/// Packs the only segment of an index.
-pub fn pack(index: &Index, ram: &RamDirectory) -> Res<Vec<u8>> {
-    let mut out = vec![];
+/// Packs the only segment of an index. Returns the pieces of the file in order, without copying the
+/// segment, so that they can be uploaded one by one. The last piece is the footer.
+pub fn pack(index: &Index, ram: &RamDirectory) -> Res<Vec<OwnedBytes>> {
+    let mut pieces = vec![];
+    let mut data_len = 0;
     let mut toc = serde_json::Map::new();
     let mut files: Vec<PathBuf> = index.load_metas()?.list_segment_files().into_iter().collect();
     files.sort();
@@ -53,27 +56,33 @@ pub fn pack(index: &Index, ram: &RamDirectory) -> Res<Vec<u8>> {
         if !ram.exists(&p)? { continue; }
         // the raw file, with Tantivy's own footer
         let b = ram.open_read(&p)?.read_bytes()?;
-        toc.insert(p.to_string_lossy().into(), serde_json::json!([out.len(), out.len() + b.len()]));
-        out.extend_from_slice(&b);
+        toc.insert(p.to_string_lossy().into(), serde_json::json!([data_len, data_len + b.len()]));
+        let start = data_len;
+        data_len += b.len();
+        pieces.push((start, b));
     }
-    let data_len = out.len();
     let meta = String::from_utf8(ram.atomic_read(Path::new("meta.json"))?).map_err(|_| bad("meta"))?;
 
-    let dir = PackDirectory::new(parse_files(&toc)?, meta.clone().into_bytes(), data_len);
-    let dir = PackDirectory { whole: Some(OwnedBytes::new(std::mem::take(&mut out))), ..dir };
+    let mut dir = PackDirectory::new(parse_files(&toc)?, meta.clone().into_bytes(), data_len);
+    dir.whole = Some(Arc::new(pieces.clone()));
     dir.cache.lock().unwrap().trace = Some(BTreeSet::new());
     crate::search::open(&dir)?;
     let hot = dir.cache.lock().unwrap().trace.take().unwrap();
 
-    let whole = dir.whole.unwrap();
-    out.extend_from_slice(&whole);
-    for b in &hot { out.extend_from_slice(&whole[block_range(*b, data_len)]); }
-    let hot_len = out.len() - data_len;
+    let mut footer = vec![];
+    for b in &hot {
+        let r = block_range(*b, data_len);
+        for (start, p) in &pieces {
+            let (from, to) = (r.start.max(*start), r.end.min(start + p.len()));
+            if from < to { footer.extend_from_slice(&p[from - start..to - start]); }
+        }
+    }
+    let hot_len = footer.len();
     let json = serde_json::to_vec(&serde_json::json!({ "files": toc, "meta": meta, "hot": hot })).unwrap();
-    out.extend_from_slice(&json);
-    out.extend_from_slice(&(hot_len as u32).to_le_bytes());
-    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
-    Ok(out)
+    footer.extend_from_slice(&json);
+    footer.extend_from_slice(&(hot_len as u32).to_le_bytes());
+    footer.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    Ok(pieces.into_iter().map(|p| p.1).chain([OwnedBytes::new(footer)]).collect())
 }
 
 fn block_range(b: usize, len: usize) -> Range<usize> { b * BLOCK..((b + 1) * BLOCK).min(len) }
@@ -122,7 +131,7 @@ impl PackDirectory {
         let f = pack.len() - footer_len(&pack);
         let mut dir = Self::from_footer(pack.len(), &pack[f..])?;
         dir.cache = Default::default(); // the copies of the hot blocks aren't needed
-        dir.whole = Some(OwnedBytes::new(pack));
+        dir.whole = Some(Arc::new(vec![(0, OwnedBytes::new(pack))]));
         Ok(dir)
     }
 
@@ -147,6 +156,9 @@ impl PackDirectory {
         out
     }
 
+    /// Bytes of the blocks in memory.
+    pub fn cached(&self) -> usize { self.cache.lock().unwrap().blocks.values().map(|b| b.len()).sum() }
+
     pub fn has_missing(&self) -> bool { !self.cache.lock().unwrap().missing.is_empty() }
 
     fn read(&self, r: Range<usize>) -> io::Result<OwnedBytes> {
@@ -154,7 +166,10 @@ impl PackDirectory {
         let blocks = r.start / BLOCK..(r.end - 1) / BLOCK + 1;
         let mut c = self.cache.lock().unwrap();
         if let Some(t) = &mut c.trace { t.extend(blocks.clone()); }
-        if let Some(w) = &self.whole { return Ok(w.slice(r)); }
+        if let Some(w) = &self.whole {
+            let (start, p) = &w[w.partition_point(|(start, _)| *start <= r.start) - 1];
+            return Ok(p.slice(r.start - start..r.end - start));
+        }
         let missing: Vec<_> = blocks.clone().filter(|b| !c.blocks.contains_key(b)).collect();
         if !missing.is_empty() {
             c.missing.extend(missing);

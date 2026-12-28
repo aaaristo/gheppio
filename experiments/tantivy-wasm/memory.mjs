@@ -9,21 +9,22 @@ async function fresh() {
   return [m, () => Math.round(memory.buffer.byteLength / 1048576)];
 }
 const mb = (x) => +(x / 1048576).toFixed(1);
+const all = (p) => { const l = []; for (let c; (c = p.next()).length; ) l.push(c); return Buffer.concat(l); };
 const packs = [], out = { docs, segs };
 for (let i = 0; i < segs; i++) {
   const [m, mem] = await fresh();
   const t = Date.now(), b = m.build(i * docs, (i + 1) * docs);
   Object.assign(out, { buildMs: Date.now() - t, buildPeakMB: mem() });
-  packs.push(b.pack());
+  packs.push(all(b.pack()));
   Object.assign(out, { packMB: mb(packs.at(-1).length), buildPackPeakMB: mem() });
 }
 if (segs > 1) {
   const [m, mem] = await fresh(), g = new m.Merge();
-  for (const p of packs) g.add(p);
+  for (const p of packs) { g.start(p.length); g.chunk(p); }
   out.inputsMB = mb(packs.reduce((a, p) => a + p.length, 0));
   const t = Date.now(), b = g.run();
   Object.assign(out, { mergeMs: Date.now() - t, mergePeakMB: mem() });
-  out.mergedMB = mb(b.pack().length);
+  out.mergedMB = mb(all(b.pack()).length);
   out.mergePackPeakMB = mem();
 }
 console.log(JSON.stringify(out));

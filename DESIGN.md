@@ -197,9 +197,9 @@ manifest replacement as indexing. If the manifest changed meanwhile, a merge can
 its input segments are all still listed and their `deletes` files are the same.
 
 - **Size cap.** Rondine uploads a file from memory, and Cloudflare Workers have 128 MB. In step 0,
-  merging into a 19 MB segment took about 72 MB, before packing it into one file and without
-  JavaScript's own copies. The first cap is 16 MB per segment (to measure on Cloudflare), so a 1 GB
-  index has about 64 segments. Packing must write in pieces instead of copying the whole segment.
+  merging and packing a 16 MB segment took 46 MB, and a 28 MB one 99 MB, without JavaScript's own
+  copies. The first cap is 16 MB per segment (to measure on Cloudflare), so a 1 GB index has about 64
+  segments. Packing must write in pieces instead of copying the whole segment.
 - **Merge early.** In step 0, merging 32 small segments into 4 cut the storage requests of a typical
   search from 120-163 to 39-44.
 - **Retired files.** When a manifest replacement stops listing a segment or `deletes` file, the same
@@ -292,8 +292,9 @@ If only merging fails, lower the segment size cap. If only check 4 is too slow, 
 cache (section 15).
 
 **Result so far (2026-12-28):** all four work with unpatched Tantivy 0.27 in Cloudflare's local
-runtime; see [`experiments/tantivy-wasm`](experiments/tantivy-wasm/README.md). Still open: the same
-on Cloudflare itself, with real R2 delays, memory and CPU limits, and warm searches.
+runtime; see [`experiments/tantivy-wasm`](experiments/tantivy-wasm/README.md). On Cloudflare itself,
+a cold search of 8 small segments took 0.4 to 0.6 s, about 75 ms per round. The free plan's limits
+are too low for indexing. Still open: 16 MB segments and 64-segment searches on the paid plan.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 
@@ -307,6 +308,7 @@ on Cloudflare itself, with real R2 delays, memory and CPU limits, and warm searc
 | Tantivy doesn't officially support WebAssembly (#541 is still open), so an upgrade could break it | It works unpatched in step 0. Pin the version and run the Worker tests on every upgrade |
 | Too slow because of many storage requests | One file per segment, cached footers, fewer segments |
 | Still too slow on Cloudflare, where memory is small | Keep the block cache in a Durable Object's SQLite, so it survives between requests. Needs an addition to Rondine; doesn't help with the 128 MB limit or WebAssembly |
+| Cloudflare's free plan can't index | Require the paid Workers plan, and say so in the documentation |
 | Many tiny segments from frequent small writes | Index waiting batches together; merge early |
 | Tantivy changes its file format | Pin the version; store it in the manifest; test upgrades |
 | Storage request charges exceed the savings on busy indexes | Measure; publish the point where a server is cheaper |

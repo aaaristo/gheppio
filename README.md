@@ -18,3 +18,9 @@ POST /indexes/notes/search     { "query": "kestrel*", "filter": { "owner": "ada"
 ```
 
 Run the tests with `cargo test`. [`DESIGN.md`](DESIGN.md) explains how it works and what comes next.
+
+## License
+
+Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at
+your option. Unless you state otherwise, any contribution you submit is licensed the same way, without
+additional terms.

@@ -3,6 +3,9 @@ name = "gheppio"
 description = "Full-text search that runs on any cloud and costs nothing in compute while idle"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
 rust-version.workspace = true
 publish = false
 

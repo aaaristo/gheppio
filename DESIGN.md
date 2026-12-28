@@ -1,7 +1,7 @@
 # Gheppio design
 
-Status: draft, 2026-12-28. Only the step 0 experiment exists (section 14). Code samples are sketches, not a final API, and
-the sizes marked "to measure" are starting guesses.
+Status: draft, 2026-12-28. Steps 0 and 1 of the plan exist (section 14): adding documents, indexing and
+searching, tested locally. The sizes marked "to measure" are starting guesses.
 
 ## 1. Summary
 
@@ -11,6 +11,9 @@ functions read only the parts each search needs. Nothing runs between requests.
 
 It is a [Rondine](https://github.com/aaaristo/rondine) app, so the same code runs on AWS, Azure,
 Google Cloud, Cloudflare or locally, using each cloud's own serverless services.
+
+**No cloud-specific code.** Gheppio never names or detects a cloud. If one of them needs special
+treatment, that belongs in Rondine, behind an interface that works on all of them (section 10).
 
 **For whom:** developers who need better search than a database offers, for small and medium
 collections, without running or paying for a search cluster.
@@ -30,7 +33,8 @@ collections, without running or paying for a search cluster.
 - Analytics and aggregations over large result sets
 - Vector search (section 12)
 - One index shared by several clouds (section 11)
-- Very large indexes. The first target is 1 GB of index files per index (to measure).
+- Very large indexes. The first target is 1 GB of index files per index (to measure), and about 120 MB
+  on Cloudflare for now, because cold searches of more are slow there (section 14).
 
 ## 2. Concepts
 
@@ -51,7 +55,7 @@ PUT /indexes/notes
     "title": { "type": "text", "boost": 2, "stored": true },
     "body":  { "type": "text" },
     "owner": { "type": "keyword" },
-    "created": { "type": "date", "sortable": true } } }
+    "created": { "type": "date" } } }
 
 POST /indexes/notes/documents
 { "put": [{ "id": "n1", "title": "Kestrels", "body": "They hover while hunting" }],
@@ -63,7 +67,11 @@ POST /indexes/notes/search
 → 200 { "sequence": 418, "hits": [{ "id": "n1", "score": 3.1, "title": "Kestrels" }] }
 ```
 
-- `query` accepts words, `"phrases"`, `prefix*`, `-excluded` and `field:word`.
+- `query` accepts words, `"phrases"`, `prefix*`, `-excluded` and `field:word`. Any text is a valid
+  query. A document matches if it contains at least one of the words; more and rarer words rank it
+  higher. Words without a field are looked up in all text fields. An empty query matches everything.
+- `filter` compares whole values of keyword and date fields, `id` and `parent`.
+- Unknown fields, in the schema's options or in documents, are refused with `400` and never ignored.
 - `at_least` is for reading your own writes: the search waits a few seconds for that batch to be
   indexed, then answers `409` if it still isn't.
 - `parent` is a reserved, optional document field: the id of the larger document this one is part of.
@@ -80,6 +88,7 @@ it can be atomic.
 | Table | `{index}` / `manifest` | Schema, segment list, `applied` (last indexed sequence), `retired` files (section 7), format version |
 | Table | `{index}` / `counter` | Last sequence number given out |
 | Table | `{index}` / `batch#{sequence}` | Pointer to a batch file |
+| Table | `{index}` / `trial` | How often indexing the next batch was tried (section 5) |
 | Bucket | `{index}/batches/{id}` | Documents waiting to be indexed |
 | Bucket | `{index}/segments/{id}` | One segment, never modified |
 | Bucket | `{index}/deletes/{id}` | Which documents of a segment are no longer valid |
@@ -93,7 +102,7 @@ more segments than a search should ever open.
 **One file per segment.** Tantivy writes several files per segment. We pack them into one, with a
 footer that says where each part is, plus the parts every search needs: the word
 dictionary and the start of each field's index. In step 0 this halved the rounds of a cold search. The
-manifest stores the footer's length, so `get_last` fetches exactly the footer in one request.
+manifest stores the footer's length, so one request fetches exactly the footer.
 
 ## 5. Adding documents
 
@@ -115,12 +124,19 @@ removes. Queue messages are limited to 64 KB, so they never carry documents.
 3. Finds older versions of those `id`s in existing segments and writes new `deletes` files.
 4. Uploads the files, then replaces the manifest **only if it hasn't changed** since step 1.
 
-If two handlers work at once, one manifest replacement fails; its files are discarded and it starts
-again. The conditional replace makes this correct. A short lease on the index can be added to avoid
+If two handlers work at once, one manifest replacement fails and that handler starts again. It leaves
+its file for clean-up instead of deleting it: after an unclear network error, a replacement that seems
+to have failed may have succeeded. The conditional replace makes this correct. A short lease on the index can be added to avoid
 wasted work, but nothing depends on it. A repeated message finds nothing after `applied` and stops.
 
 **A lost message must not strand a batch.** A schedule looks for indexes with old waiting batches and
 queues them again.
+
+**A batch that always fails must not stop the ones behind it.** Batches are checked when accepted, so
+this should only happen through a bug, a damaged file or too little memory. The number of tries is
+written before the work starts, so that runs killed halfway count too. After three tries the batch is
+indexed alone; after six it is set aside: indexing continues without it, its file is kept, and
+`GET /indexes/{index}` reports it. A bucket that can't be reached doesn't count as a try.
 
 **Cost of replacing documents.** Step 3 looks up every incoming `id` in every segment. A small filter
 in each segment footer rules out most segments without reading more. Indexes that only ever add
@@ -173,6 +189,10 @@ Rondine's buckets are asynchronous and a Cloudflare Worker can't block. So Tanti
 outside Tantivy. Some reads depend on earlier ones (the term dictionary says where the matches are),
 so a cold search needs several rounds. To keep them few, we fetch the parts we can predict before the
 first run. Blocks used by a search stay in memory until it ends, so every round makes progress.
+
+**Later: segments in groups.** Today all segments of an index are searched together, so memory grows
+with their number. Searching a few at a time and keeping only the best hits would limit it, at the
+cost of more rounds.
 
 The cache is a small interface, the same on every cloud. The first version keeps blocks in memory. A
 cache that survives between requests can be added behind it without changing the search code or the
@@ -242,6 +262,8 @@ large for a Worker. They aren't in the first version.
 | A real deployment on each cloud | Never done yet | Local only |
 | A portable time limit for message handlers | Merges must know how long they have | Small merges |
 | Uploading a file in parts | Segments larger than memory | 16 MB cap |
+| Reading many ranges at once (`get_ranges`), if possible from a cache for files that never change | Cloudflare allows 6 storage requests at a time, so many small reads are slow there | Many `get_range` calls; about 120 MB per index on Cloudflare |
+| Building Tantivy's random-number dependencies for WebAssembly | `getrandom` and `uuid` need a compiler flag and a feature that only the final build can set | Checked by hand |
 | Deploying a saved build (`--artifact`) | Users want a tested release | Build from source |
 
 Also to check: that reading a batch right after its change event always finds it on every cloud, and
@@ -289,14 +311,18 @@ natural first user.
 3. Merge segments, and find the largest result that fits in memory.
 4. Search 32 segments, cold and warm, counting rounds, requests, bytes and time.
 
-If only merging fails, lower the segment size cap. If only check 4 is too slow, try a Durable Object
-cache (section 15).
+If only merging fails, lower the segment size cap. If only check 4 is too slow, see section 15.
 
 **Result so far (2026-12-28):** all four work with unpatched Tantivy 0.27 in Cloudflare's local
 runtime; see [`experiments/tantivy-wasm`](experiments/tantivy-wasm/README.md). On Cloudflare itself
 (paid plan) results match too, and building and merging 16 MB segments fits. Cold searches are the
 problem: 0.5 to 1.9 s for 8 segments of 15 MB, but 2.6 to 12 s for 64, using more than 128 MB. Warm ones
-take 0.1 to 0.2 s, up to 1.2 s for phrases. **Still to decide:** how to search 1 GB on Cloudflare.
+take 0.1 to 0.2 s, up to 1.2 s for phrases. The way forward is `get_ranges` in Rondine (section 10).
+Until then we recommend at most about 120 MB per index there.
+
+**Step 1 (2026-12-28):** done locally. The comparison and crash tests pass, and the crate compiles for
+WebAssembly, but it has not run on any cloud. Not there yet: replacing and deleting documents. Until
+step 2, sending an `id` again in a later request can show that document twice.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 
@@ -309,8 +335,8 @@ take 0.1 to 0.2 s, up to 1.2 s for phrases. **Still to decide:** how to search 1
 |---|---|
 | Tantivy doesn't officially support WebAssembly (#541 is still open), so an upgrade could break it | It works unpatched in step 0. Pin the version and run the Worker tests on every upgrade |
 | Too slow because of many storage requests | One file per segment, cached footers, fewer segments |
-| Still too slow on Cloudflare, where memory is small | Keep the block cache in a Durable Object's SQLite, so it survives between requests. Needs an addition to Rondine; doesn't help with the 128 MB limit or WebAssembly |
-| Cold searches of large indexes are too slow on Cloudflare: 6 connections and 128 MB per Worker | Not decided. Split a search over several Workers, each with its own connections; or a Durable Object cache; or a smaller size target there |
+| Still too slow on Cloudflare, where memory is small | Rondine could offer a cache that survives between requests, in a Durable Object there. Doesn't help with the 128 MB limit or WebAssembly |
+| Cold searches of large indexes are too slow on Cloudflare: 6 connections and 128 MB per Worker | `get_ranges` in Rondine, and a smaller size target there until then. Splitting a search over several Workers doesn't help: they share the 6 connections of the first request |
 | A plain Worker on Cloudflare's free plan can't index | Ask for the paid plan. Indexing in a Durable Object may work on the free one (not tried) |
 | Many tiny segments from frequent small writes | Index waiting batches together; merge early |
 | Tantivy changes its file format | Pin the version; store it in the manifest; test upgrades |
@@ -320,5 +346,4 @@ take 0.1 to 0.2 s, up to 1.2 s for phrases. **Still to decide:** how to search 1
 
 1. Is Gheppio only a service, or also a library that a Rondine app can include and call directly?
 2. What is the first real use: Stormo's memory, documentation search, or something else?
-3. Is leaving out Cloudflare acceptable if step 0 fails there?
-4. Which languages matter first?
+3. Which languages matter first?

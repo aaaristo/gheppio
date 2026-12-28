@@ -1,0 +1,316 @@
+//! "Run, fetch what's missing, run again" over several segments (DESIGN.md, section 6).
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+
+use rondine::{Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tantivy::collector::TopDocs;
+use tantivy::directory::Directory;
+use tantivy::query::{Bm25StatisticsProvider, Query};
+use tantivy::schema::{Field, IndexRecordOption, Value as _};
+use tantivy::{DocAddress, Index, ReloadPolicy, Searcher, TantivyDocument, Term};
+
+use super::document::format_date;
+use super::internal;
+use super::pack::PackDirectory;
+use super::query::{Expansions, Plan, Prefix, MAX_PREFIX_WORDS};
+use super::schema::{Compiled, IndexSchema, ID};
+
+pub const MAX_LIMIT: usize = 100;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest {
+    #[serde(default)]
+    pub query: String,
+    /// Fields that must have exactly this value.
+    #[serde(default)]
+    pub filter: BTreeMap<String, String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Wait until this batch is indexed.
+    #[serde(default)]
+    pub at_least: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hit {
+    pub id: String,
+    pub score: f32,
+    /// `parent` and the stored fields.
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+}
+
+pub(super) fn open(dir: &(impl Directory + Clone)) -> tantivy::Result<Searcher> {
+    let index = Index::open(dir.clone())?;
+    // `Manual`: the default starts a thread that watches for changes
+    let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).doc_store_cache_num_blocks(4);
+    Ok(reader.try_into()?.searcher())
+}
+
+/// Word statistics of all segments, so that scores don't depend on how documents are split up.
+#[derive(Default)]
+struct Statistics {
+    documents: u64,
+    words: HashMap<Field, u64>,
+    frequencies: HashMap<Term, u64>,
+}
+
+impl Bm25StatisticsProvider for Statistics {
+    fn total_num_tokens(&self, f: Field) -> tantivy::Result<u64> {
+        Ok(self.words.get(&f).copied().unwrap_or(0))
+    }
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        Ok(self.documents)
+    }
+    fn doc_freq(&self, t: &Term) -> tantivy::Result<u64> {
+        Ok(self.frequencies.get(t).copied().unwrap_or(0))
+    }
+}
+
+struct Segment {
+    dir: PackDirectory,
+    searcher: Option<Searcher>,
+    /// Its statistics are included and the matches of every word are in memory.
+    counted: bool,
+    top: Option<Vec<(f32, DocAddress)>>,
+}
+
+impl Segment {
+    /// Turns a failed read of a missing block into `None`; other errors are real.
+    fn wait<T>(&self, r: tantivy::Result<T>) -> Result<Option<T>> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(_) if self.dir.has_missing() => Ok(None),
+            Err(e) => Err(internal(e)),
+        }
+    }
+}
+
+/// One search. Call `run` until it returns the hits, and supply the missing blocks in between.
+pub struct Search {
+    compiled: Compiled,
+    plan: Plan,
+    /// The query without prefixes, to know its words.
+    words: Vec<(Term, bool)>,
+    limit: usize,
+    segments: Vec<Segment>,
+    statistics: Statistics,
+    expansions: Expansions,
+    winners: Option<Vec<(f32, usize, DocAddress)>>,
+}
+
+impl Search {
+    pub fn new(schema: &IndexSchema, request: &SearchRequest) -> Result<Search> {
+        let limit = request.limit.unwrap_or(10);
+        if !(1..=MAX_LIMIT).contains(&limit) {
+            return Err(Error::invalid(format!("limit must be 1 to {MAX_LIMIT}")));
+        }
+        let compiled = schema.compile()?;
+        let plan = Plan::new(&compiled, &request.query, &request.filter)?;
+        let mut words: BTreeMap<Term, bool> = BTreeMap::new();
+        plan.query(&Expansions::new()).query_terms(&mut |t, positions| *words.entry(t.clone()).or_default() |= positions);
+        Ok(Search {
+            compiled,
+            plan,
+            words: words.into_iter().collect(),
+            limit,
+            segments: vec![],
+            statistics: Statistics::default(),
+            expansions: Expansions::new(),
+            winners: None,
+        })
+    }
+
+    /// Adds a segment. All of them must be there before the first `run`.
+    pub fn add(&mut self, dir: PackDirectory) {
+        self.segments.push(Segment { dir, searcher: None, counted: false, top: None });
+    }
+
+    /// Runs as far as the blocks in memory allow. `None` means: fetch what `take_missing`
+    /// returns, `supply` it and run again.
+    pub fn run(&mut self) -> Result<Option<Vec<Hit>>> {
+        // Each phase needs the one before to be complete in every segment. Within a phase all
+        // segments go as far as they can, to ask for many blocks at once.
+        let mut complete = true;
+        for i in 0..self.segments.len() {
+            complete &= self.count(i)?;
+        }
+        if !complete {
+            return Ok(None);
+        }
+
+        let query = self.plan.query(&self.expansions);
+        for s in &mut self.segments {
+            if s.top.is_none() {
+                s.top = s.wait(top(s.searcher.as_ref(), &*query, self.limit, &self.statistics))?;
+                complete &= s.top.is_some();
+            }
+        }
+        if !complete {
+            return Ok(None);
+        }
+
+        let winners = self.winners.get_or_insert_with(|| {
+            let mut all: Vec<_> = (self.segments.iter().enumerate())
+                .flat_map(|(i, s)| s.top.iter().flatten().map(move |(score, a)| (*score, i, *a)))
+                .collect();
+            all.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // everything tied with the last place stays, because the `id`s decide
+            if let Some(last) = all.get(self.limit - 1).map(|w| w.0) {
+                all.retain(|w| w.0 >= last);
+            }
+            all
+        });
+        let mut hits = vec![];
+        for (score, i, address) in winners.iter() {
+            let s = &self.segments[*i];
+            let Some(searcher) = &s.searcher else { continue };
+            match s.wait(searcher.doc::<TantivyDocument>(*address))? {
+                Some(d) => hits.push(hit(&self.compiled, *score, &d)),
+                None => complete = false,
+            }
+        }
+        if !complete {
+            return Ok(None);
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        hits.truncate(self.limit);
+        Ok(Some(hits))
+    }
+
+    /// Opens a segment, adds its statistics and expands prefixes. `false` if a block is missing.
+    fn count(&mut self, i: usize) -> Result<bool> {
+        let s = &mut self.segments[i];
+        if s.counted {
+            return Ok(true);
+        }
+        if s.searcher.is_none() {
+            s.searcher = s.wait(open(&s.dir))?;
+        }
+        let Some(searcher) = &s.searcher else { return Ok(false) };
+        let mut complete = true;
+        let (mut frequencies, mut tokens, mut expansions) = (vec![], HashMap::new(), vec![]);
+        for (term, positions) in &self.words {
+            match s.wait(searcher.doc_freq(term))? {
+                Some(n) => frequencies.push((term, n)),
+                None => complete = false,
+            }
+            match s.wait(searcher.total_num_tokens(term.field()))? {
+                Some(n) => _ = tokens.insert(term.field(), n),
+                None => complete = false,
+            }
+            let option = if *positions { IndexRecordOption::WithFreqsAndPositions } else { IndexRecordOption::WithFreqs };
+            complete &= s.wait(prefetch(searcher, term, option))?.is_some();
+        }
+        for prefix in self.plan.prefixes() {
+            let Some(words) = s.wait(expand(searcher, &prefix))? else {
+                complete = false;
+                continue;
+            };
+            if words.len() > MAX_PREFIX_WORDS {
+                return Err(too_many(&prefix));
+            }
+            for w in &words {
+                let term = Term::from_field_text(prefix.field, w);
+                complete &= s.wait(prefetch(searcher, &term, IndexRecordOption::Basic))?.is_some();
+            }
+            expansions.push((prefix, words));
+        }
+        if !complete {
+            return Ok(false);
+        }
+
+        // nothing above changed the totals, so each segment is counted exactly once
+        for (t, n) in frequencies {
+            *self.statistics.frequencies.entry(t.clone()).or_default() += n;
+        }
+        for (f, n) in tokens {
+            *self.statistics.words.entry(f).or_default() += n;
+        }
+        self.statistics.documents += searcher.num_docs();
+        for (prefix, words) in expansions {
+            let all = self.expansions.entry(prefix.clone()).or_default();
+            all.extend(words);
+            if all.len() > MAX_PREFIX_WORDS {
+                return Err(too_many(&prefix));
+            }
+        }
+        s.counted = true;
+        Ok(true)
+    }
+
+    /// The missing ranges, by segment in the order they were added.
+    pub fn take_missing(&self) -> Vec<(usize, Range<usize>)> {
+        let segments = self.segments.iter().enumerate();
+        segments.flat_map(|(i, s)| s.dir.take_missing().into_iter().map(move |r| (i, r))).collect()
+    }
+
+    pub fn supply(&self, segment: usize, start: usize, bytes: &[u8]) {
+        self.segments[segment].dir.supply(start, bytes)
+    }
+}
+
+fn too_many(p: &Prefix) -> Error {
+    Error::limit_exceeded(format!("`{}*` stands for more than {MAX_PREFIX_WORDS} words; use a longer start", p.start))
+}
+
+fn top(s: Option<&Searcher>, q: &dyn Query, limit: usize, st: &Statistics) -> tantivy::Result<Vec<(f32, DocAddress)>> {
+    let Some(s) = s else { return Ok(vec![]) };
+    s.search_with_statistics_provider(q, &TopDocs::with_limit(limit).order_by_score(), st)
+}
+
+/// Reads the matches of a word now. Left to itself, a search stops at the first missing block.
+fn prefetch(s: &Searcher, term: &Term, option: IndexRecordOption) -> tantivy::Result<()> {
+    for r in s.segment_readers() {
+        let lengths = match s.schema().get_field_entry(term.field()).has_fieldnorms() {
+            true => r.get_fieldnorms_reader(term.field()).map(|_| ()),
+            false => Ok(()),
+        };
+        let index = r.inverted_index(term.field())?;
+        if let Some(info) = index.get_term_info(term)? {
+            index.read_postings_from_terminfo(&info, option)?;
+        }
+        lengths?;
+    }
+    Ok(())
+}
+
+/// The words with this start in one segment, at most one more than allowed.
+fn expand(s: &Searcher, p: &Prefix) -> tantivy::Result<Vec<String>> {
+    let mut out = vec![];
+    for r in s.segment_readers() {
+        let index = r.inverted_index(p.field)?;
+        let mut words = index.terms().range().ge(p.start.as_bytes()).into_stream()?;
+        while words.advance() && words.key().starts_with(p.start.as_bytes()) && out.len() <= MAX_PREFIX_WORDS {
+            out.push(String::from_utf8_lossy(words.key()).into_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn hit(c: &Compiled, score: f32, d: &TantivyDocument) -> Hit {
+    let mut id = String::new();
+    let mut fields = Map::new();
+    for (field, value) in d.field_values() {
+        let name = c.tantivy.get_field_name(field);
+        let v = match (value.as_str(), value.as_datetime()) {
+            (Some(s), _) if name == ID => {
+                id = s.to_string();
+                continue;
+            }
+            (Some(s), _) => Value::from(s),
+            (_, Some(t)) => Value::from(format_date(t)),
+            _ => continue,
+        };
+        match fields.get_mut(name) {
+            None => _ = fields.insert(name.to_string(), v),
+            Some(Value::Array(l)) => l.push(v),
+            Some(first) => *first = Value::Array(vec![first.take(), v]),
+        }
+    }
+    Hit { id, score, fields }
+}

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/gheppio"]
+exclude = ["experiments"]
 
 [workspace.package]
 version = "0.0.0"
@@ -8,4 +9,16 @@ edition = "2021"
 rust-version = "1.94.1"
 
 [workspace.dependencies]
-rondine = "0.0.1"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+rondine = "0.0.3"
+rondine-local = "0.0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Pinned: the segment format depends on it (DESIGN.md, section 15).
+tantivy = { version = "=0.27.0", default-features = false, features = ["lz4-compression", "stemmer"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+unicode-segmentation = "1"
+
+# Tests build and search many small indexes; unoptimised Tantivy is very slow.
+[profile.dev.package."*"]
+opt-level = 2

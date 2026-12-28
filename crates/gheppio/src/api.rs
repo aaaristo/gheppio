@@ -1,0 +1,119 @@
+//! The HTTP API (DESIGN.md, section 3). Access control is step 3 of the plan: until then, anyone
+//! who can reach the service can use it.
+
+use std::collections::BTreeMap;
+
+use rondine::prelude::*;
+
+use crate::engine::{Document, FieldType, Hit, IndexSchema, SearchRequest};
+use crate::model::{manifest, Batch, Data, Manifest, Record, COUNTER, FORMAT};
+use crate::{indexing, searching};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewIndex {
+    pub fields: BTreeMap<String, FieldType>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IndexInfo {
+    pub index: String,
+    pub fields: BTreeMap<String, FieldType>,
+    /// Last batch accepted, and last batch that searches include.
+    pub accepted: u64,
+    pub applied: u64,
+    pub documents: u64,
+    pub segments: usize,
+    pub bytes: u64,
+    /// Batches that could not be indexed.
+    pub set_aside: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Changes {
+    pub put: Vec<Document>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Accepted {
+    pub sequence: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SearchResponse {
+    /// The version that was searched: the last batch it includes.
+    pub sequence: u64,
+    pub hits: Vec<Hit>,
+}
+
+/// Creates an index. Repeating the request is harmless; a different schema is a conflict.
+#[endpoint(PUT "/indexes/{index}")]
+pub async fn create_index(ctx: Ctx, Path(index): Path<String>, Json(req): Json<NewIndex>) -> ApiResult<Json<IndexInfo>> {
+    let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+    if index.is_empty() || index.len() > 64 || !index.chars().all(ok) {
+        return Err(ApiError::bad_request("an index name has 1 to 64 lowercase letters, digits, - and _"));
+    }
+    let schema = IndexSchema { fields: req.fields, text_rules: crate::engine::TEXT_RULES };
+    schema.check()?;
+    let new = Manifest { format: FORMAT, schema: schema.clone(), segments: vec![], applied: 0, set_aside: vec![] };
+    let now = ctx.now();
+    let created = ctx
+        .table::<Record>()
+        .batch(Record::partition(&index))
+        .insert(&Record::new(&index, now, Data::Manifest(new)))
+        .insert(&Record::new(&index, now, Data::Counter(0)))
+        .commit()
+        .await;
+    if let Err(e) = created {
+        if !indexing::lost_race(&e) {
+            return Err(e.into());
+        }
+        if manifest(&ctx, &index).await?.1.schema != schema {
+            return Err(ApiError::conflict(format!("index `{index}` exists with other fields")));
+        }
+    }
+    info(&ctx, index).await.map(Json)
+}
+
+#[endpoint(GET "/indexes/{index}")]
+pub async fn get_index(ctx: Ctx, Path(index): Path<String>) -> ApiResult<Json<IndexInfo>> {
+    info(&ctx, index).await.map(Json)
+}
+
+async fn info(ctx: &Ctx, index: String) -> ApiResult<IndexInfo> {
+    let (_, m) = manifest(ctx, &index).await?;
+    let counter = ctx.table::<Record>().get(&Record::item(&index, COUNTER)).await?.or_not_found()?;
+    let Data::Counter(accepted) = counter.data else { return Err(ApiError::internal("the counter is damaged")) };
+    Ok(IndexInfo {
+        index,
+        fields: m.schema.fields,
+        accepted,
+        applied: m.applied,
+        documents: m.segments.iter().map(|s| s.documents as u64).sum(),
+        segments: m.segments.len(),
+        bytes: m.segments.iter().map(|s| s.size).sum(),
+        set_aside: m.set_aside.iter().map(|b: &Batch| b.sequence).collect(),
+    })
+}
+
+/// Accepts documents. They are safe once this returns, and searchable soon after.
+#[endpoint(POST "/indexes/{index}/documents")]
+pub async fn add_documents(ctx: Ctx, Path(index): Path<String>, Json(req): Json<Changes>) -> ApiResult<(StatusCode, Json<Accepted>)> {
+    let (_, m) = manifest(&ctx, &index).await?;
+    if req.put.is_empty() {
+        return Err(ApiError::bad_request("`put` has no documents"));
+    }
+    for d in &req.put {
+        d.check(&m.schema)?;
+    }
+    let sequence = indexing::accept(&ctx, &index, &req.put).await?;
+    Ok((StatusCode::ACCEPTED, Json(Accepted { sequence })))
+}
+
+#[endpoint(POST "/indexes/{index}/search")]
+pub async fn search(ctx: Ctx, Path(index): Path<String>, Json(req): Json<SearchRequest>) -> ApiResult<Json<SearchResponse>> {
+    let m = searching::version(&ctx, &index, req.at_least).await?;
+    let hits = searching::search(&ctx, &index, &m, &req).await?;
+    Ok(Json(SearchResponse { sequence: m.applied, hits }))
+}

@@ -191,6 +191,7 @@ pub(crate) async fn clean(ctx: &Ctx, index: &str) -> Result<()> {
     let (_, after) = manifest(ctx, index).await?;
     for m in [before, after] {
         used.extend(m.segments.iter().flat_map(|s| files(index, s)));
+        used.extend(m.removed.map(|id| removed_path(index, id)));
         used.extend(m.set_aside.iter().map(|b| batch_path(index, b.file)));
     }
 

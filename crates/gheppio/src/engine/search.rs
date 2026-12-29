@@ -15,7 +15,7 @@ use super::document::format_date;
 use super::{internal, Deleted};
 use super::pack::PackDirectory;
 use super::query::{Expansions, Plan, Prefix, MAX_PREFIX_WORDS};
-use super::schema::{Compiled, IndexSchema, ID};
+use super::schema::{Compiled, IndexSchema, ID, VERSION};
 
 pub const MAX_LIMIT: usize = 100;
 
@@ -338,24 +338,42 @@ fn ranks(s: &Searcher, id: Field) -> tantivy::Result<Vec<u32>> {
     Ok(out)
 }
 
-/// The numbers of the documents with these `id`s. `None` if a block is missing, as in `Search::run`.
-pub fn find<'a>(schema: &IndexSchema, dir: &PackDirectory, ids: impl Iterator<Item = &'a str>) -> Result<Option<Vec<u32>>> {
+/// A document with one of the wanted `id`s. It may be marked as deleted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Found {
+    /// Place of its `id` in the list given to `find`.
+    pub id: usize,
+    /// Its number in the segment.
+    pub doc: u32,
+    pub version: Option<u64>,
+}
+
+/// Looks for documents with these `id`s, and reads their versions if asked to. `None` if a block is
+/// missing, as in `Search::run`.
+pub fn find(schema: &IndexSchema, dir: &PackDirectory, ids: &[&str], versions: bool) -> Result<Option<Vec<Found>>> {
     let id = schema.compile()?.id;
-    let run = || -> tantivy::Result<Vec<u32>> {
+    let run = || -> tantivy::Result<Vec<Found>> {
         let s = open(dir)?;
         let (mut out, mut failed) = (vec![], None);
-        let index = s.segment_reader(0).inverted_index(id)?;
-        for i in ids {
-            match index.read_postings(&Term::from_field_text(id, i), IndexRecordOption::Basic) {
-                Ok(Some(p)) if p.doc() != TERMINATED => out.push(p.doc()),
+        let segment = s.segment_reader(0);
+        let index = segment.inverted_index(id)?;
+        for (i, text) in ids.iter().enumerate() {
+            match index.read_postings(&Term::from_field_text(id, text), IndexRecordOption::Basic) {
+                Ok(Some(p)) if p.doc() != TERMINATED => out.push(Found { id: i, doc: p.doc(), version: None }),
                 Ok(_) => {}
                 Err(e) => failed = Some(e),
             }
         }
-        match failed {
-            Some(e) => Err(e.into()),
-            None => Ok(out),
+        if let Some(e) = failed {
+            return Err(e.into());
         }
+        if versions && !out.is_empty() {
+            // there is no column if no document has a version
+            if let Some(column) = segment.fast_fields().column_opt::<u64>(VERSION)? {
+                out.iter_mut().for_each(|f| f.version = column.first(f.doc));
+            }
+        }
+        Ok(out)
     };
     match run() {
         Ok(l) => Ok(Some(l)),

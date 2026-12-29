@@ -5,7 +5,7 @@ use rondine::prelude::*;
 use crate::engine::{Document, IndexSchema};
 
 /// Version of the layout of the table, the bucket and the segment files.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 /// Everything about one index, in one partition so that changes to it can be atomic.
 #[derive(Debug, Clone, Serialize, Deserialize, Entity)]
@@ -49,6 +49,9 @@ pub struct Manifest {
     /// Batches that could not be indexed. Their files are kept.
     #[serde(default)]
     pub set_aside: Vec<Batch>,
+    /// File with the deletions that had a version (`versions::Removed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Ulid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +150,10 @@ pub fn deletes_path(index: &str, id: Ulid) -> String {
     format!("{index}/deletes/{id}")
 }
 
+pub fn removed_path(index: &str, id: Ulid) -> String {
+    format!("{index}/removed/{id}")
+}
+
 /// What a batch file holds. No `id` is in both lists.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,7 +161,38 @@ pub struct Changes {
     #[serde(default)]
     pub put: Vec<Document>,
     #[serde(default)]
-    pub delete: Vec<String>,
+    pub delete: Vec<Deletion>,
+}
+
+/// An `id`, or an `id` with the version that no longer exists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, expecting = "`delete` takes ids, or objects with `id` and a whole number as `version`")]
+pub enum Deletion {
+    Id(String),
+    Versioned(VersionedId),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionedId {
+    pub id: String,
+    pub version: u64,
+}
+
+impl Deletion {
+    pub fn id(&self) -> &String {
+        match self {
+            Deletion::Id(id) => id,
+            Deletion::Versioned(v) => &v.id,
+        }
+    }
+
+    pub fn into_parts(self) -> (String, Option<u64>) {
+        match self {
+            Deletion::Id(id) => (id, None),
+            Deletion::Versioned(v) => (v.id, Some(v.version)),
+        }
+    }
 }
 
 /// Merge small segments of an index, if there are enough.

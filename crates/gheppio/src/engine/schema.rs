@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rondine::{Error, Result};
 use serde::{Deserialize, Serialize};
 use tantivy::schema::{
-    DateOptions, Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, STORED, STRING,
+    DateOptions, FAST, Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, STORED, STRING,
 };
 use tantivy::tokenizer::TokenizerManager;
 
@@ -13,7 +13,8 @@ use super::text;
 
 pub const ID: &str = "id";
 pub const PARENT: &str = "parent";
-const RESERVED: [&str; 3] = [ID, PARENT, "score"];
+pub const VERSION: &str = "version";
+const RESERVED: [&str; 4] = [ID, PARENT, VERSION, "score"];
 const MAX_FIELDS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +65,7 @@ pub struct Compiled {
     pub tokenizers: TokenizerManager,
     pub id: Field,
     pub parent: Field,
+    pub version: Field,
     pub fields: BTreeMap<String, (Field, FieldType)>,
 }
 
@@ -104,6 +106,8 @@ impl IndexSchema {
         let tokenizers = TokenizerManager::default();
         let id = b.add_text_field(ID, STRING | STORED);
         let parent = b.add_text_field(PARENT, STRING | STORED);
+        // a column of its own, which searches never read
+        let version = b.add_u64_field(VERSION, FAST);
         let mut fields = BTreeMap::new();
         for (name, t) in &self.fields {
             let field = match t {
@@ -128,6 +132,6 @@ impl IndexSchema {
             };
             fields.insert(name.clone(), (field, t.clone()));
         }
-        Ok(Compiled { tantivy: b.build(), tokenizers, id, parent, fields })
+        Ok(Compiled { tantivy: b.build(), tokenizers, id, parent, version, fields })
     }
 }

@@ -50,7 +50,7 @@ pub async fn create_index(ctx: Ctx, Path(index): Path<String>, Json(req): Json<N
     }
     let schema = IndexSchema { fields: req.fields, text_rules: crate::engine::TEXT_RULES };
     schema.check()?;
-    let new = Manifest { format: FORMAT, schema: schema.clone(), segments: vec![], applied: 0, set_aside: vec![] };
+    let new = Manifest { format: FORMAT, schema: schema.clone(), segments: vec![], applied: 0, set_aside: vec![], removed: None };
     let now = ctx.now();
     let created = ctx
         .table::<Record>()
@@ -102,7 +102,7 @@ pub async fn add_documents(ctx: Ctx, Path(index): Path<String>, headers: HeaderM
         return Err(ApiError::bad_request("`put` and `delete` are both empty"));
     }
     let put: BTreeSet<_> = req.put.iter().map(|d| &d.id).collect();
-    if let Some(id) = req.delete.iter().find(|id| put.contains(id)) {
+    if let Some(id) = req.delete.iter().map(|d| d.id()).find(|id| put.contains(id)) {
         return Err(ApiError::bad_request(format!("document `{id}` is in both `put` and `delete`")));
     }
     for d in &req.put {

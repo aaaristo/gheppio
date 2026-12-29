@@ -6,9 +6,10 @@ use std::time::Duration;
 use rondine::prelude::*;
 use rondine::ErrorKind;
 
-use crate::engine::{self, Document, IndexSchema, PackDirectory};
+use crate::engine::{self, Deleted, Document, Found, IndexSchema, PackDirectory};
 use crate::model::*;
 use crate::searching::fetch_all;
+use crate::versions::{combine, Edit, Removed};
 use crate::{step, upkeep};
 
 /// Most bytes of waiting batches that go into one segment (to measure). A single larger batch is
@@ -171,13 +172,30 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
         }
         step("index: try noted").await?;
 
-        let changes = parse(&files?)?;
-        let documents: Vec<&Document> = changes.values().flatten().collect();
+        let mut changes = combine(parse(&files?)?);
+        let older = find_older(ctx, index, &m, &changes).await?;
+        let mut removed = removed(ctx, index, &m).await?;
+        let before = removed.clone();
+        let mut stored: BTreeMap<String, u64> = BTreeMap::new();
+        for (id, version) in older.iter().flat_map(|o| &o.documents).filter_map(|(id, f)| Some((id, f.version?))) {
+            stored.insert(id.clone(), version);
+        }
+        changes.retain(|id, c| !c.is_outdated(stored.get(id).copied().or_else(|| removed.version(id))));
+
+        let documents: Vec<&Document> = changes.values().filter_map(|c| c.document.as_ref()).collect();
         let built = if documents.is_empty() { None } else { Some(engine::build(&m.schema, &documents)?) };
         step("index: segment built").await?;
 
-        let ids: Vec<&str> = changes.keys().map(String::as_str).collect();
-        retired = delete(ctx, index, &mut m, &ids).await?;
+        retired = delete(ctx, index, &mut m, older, &changes).await?;
+        removed.update(&changes, ctx.now());
+        if removed != before {
+            retired.extend(m.removed.take().map(|old| removed_path(index, old)));
+            if !removed.is_empty() {
+                let file = ctx.ulid();
+                ctx.bucket::<Files>().put(removed_path(index, file), serde_json::to_vec(&removed)?).await?;
+                m.removed = Some(file);
+            }
+        }
         step("index: deletes uploaded").await?;
         if let Some(segment) = built {
             m.segments.push(upkeep::upload(ctx, index, segment).await?);
@@ -201,33 +219,47 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Marks older versions of these documents as deleted, in new files that `m` then refers to.
-/// Returns the files it no longer refers to.
-async fn delete(ctx: &Ctx, index: &str, m: &mut Manifest, ids: &[&str]) -> Result<Vec<String>> {
-    // not all at once, because each needs the segment's dictionary in memory
-    let mut changed = vec![];
-    for (group, entries) in m.segments.chunks(PARALLEL_SEGMENTS).enumerate() {
-        let found = entries.iter().map(|s| delete_in(ctx, index, &m.schema, s, ids));
-        let found = futures::future::try_join_all(found).await?;
-        changed.extend(found.into_iter().enumerate().filter_map(|(i, d)| Some((group * PARALLEL_SEGMENTS + i, d?))));
-    }
-    let mut retired = vec![];
-    for (i, deletes) in changed {
-        let s = &mut m.segments[i];
-        retired.extend(s.deletes.take().map(|old| deletes_path(index, old.file)));
-        s.deletes = Some(deletes);
-    }
-    retired.extend(upkeep::drop_empty(index, m));
-    Ok(retired)
+/// Documents of one segment that a run changes.
+struct Older {
+    /// Place of the segment in the manifest.
+    segment: usize,
+    deleted: Deleted,
+    documents: Vec<(String, Found)>,
 }
 
-async fn delete_in(ctx: &Ctx, index: &str, schema: &IndexSchema, s: &SegmentEntry, ids: &[&str]) -> Result<Option<Deletes>> {
+/// Finds the current versions of the documents that `changes` mentions.
+async fn find_older(ctx: &Ctx, index: &str, m: &Manifest, changes: &BTreeMap<String, Edit>) -> Result<Vec<Older>> {
+    let ids: Vec<&str> = changes.keys().map(String::as_str).collect();
+    let versions = changes.values().any(|c| c.version.is_some() && !c.forced);
+    // not all at once, because each needs the segment's dictionary in memory
+    let mut out = vec![];
+    for (group, entries) in m.segments.chunks(PARALLEL_SEGMENTS).enumerate() {
+        let found = entries.iter().map(|s| find_in(ctx, index, &m.schema, s, &ids, versions));
+        for (i, found) in futures::future::try_join_all(found).await?.into_iter().enumerate() {
+            if let Some((deleted, found)) = found {
+                let documents = found.into_iter().map(|f| (ids[f.id].to_string(), f)).collect();
+                out.push(Older { segment: group * PARALLEL_SEGMENTS + i, deleted, documents });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The documents of one segment with these `id`s that are still valid, if there are any.
+async fn find_in(
+    ctx: &Ctx,
+    index: &str,
+    schema: &IndexSchema,
+    s: &SegmentEntry,
+    ids: &[&str],
+    versions: bool,
+) -> Result<Option<(Deleted, Vec<Found>)>> {
     let path = segment_path(index, s.id);
     let part = |start: u64, end: u64| (path.clone(), start, end);
     let footer = fetch_all(ctx, vec![part(s.size - s.footer, s.size)]).await?;
     let dir = PackDirectory::from_footer(s.size as usize, &footer[0])?;
-    let found = loop {
-        if let Some(found) = engine::find(schema, &dir, ids.iter().copied())? {
+    let mut found = loop {
+        if let Some(found) = engine::find(schema, &dir, ids, versions)? {
             break found;
         }
         let missing = dir.take_missing();
@@ -239,12 +271,34 @@ async fn delete_in(ctx: &Ctx, index: &str, schema: &IndexSchema, s: &SegmentEntr
     if found.is_empty() {
         return Ok(None);
     }
-    let mut deleted = upkeep::deleted(ctx, index, s).await?;
-    let before = deleted.count();
-    found.into_iter().for_each(|d| deleted.insert(d));
-    match deleted.count() > before {
-        true => upkeep::upload_deletes(ctx, index, &deleted).await.map(Some),
-        false => Ok(None),
+    let deleted = upkeep::deleted(ctx, index, s).await?;
+    found.retain(|f| !deleted.contains(f.doc));
+    Ok((!found.is_empty()).then_some((deleted, found)))
+}
+
+/// Marks the older versions of changed documents as deleted, in new files that `m` then refers to.
+/// Returns the files it no longer refers to.
+async fn delete(ctx: &Ctx, index: &str, m: &mut Manifest, older: Vec<Older>, changes: &BTreeMap<String, Edit>) -> Result<Vec<String>> {
+    let uploads = older.into_iter().filter_map(|mut o| {
+        let before = o.deleted.count();
+        o.documents.iter().filter(|(id, _)| changes.contains_key(id)).for_each(|(_, f)| o.deleted.insert(f.doc));
+        (o.deleted.count() > before)
+            .then_some(async move { upkeep::upload_deletes(ctx, index, &o.deleted).await.map(|d| (o.segment, d)) })
+    });
+    let uploaded = futures::future::try_join_all(uploads).await?;
+    let mut retired = vec![];
+    for (i, deletes) in uploaded {
+        let old = m.segments[i].deletes.replace(deletes);
+        retired.extend(old.map(|old| deletes_path(index, old.file)));
+    }
+    retired.extend(upkeep::drop_empty(index, m));
+    Ok(retired)
+}
+
+async fn removed(ctx: &Ctx, index: &str, m: &Manifest) -> Result<Removed> {
+    match m.removed {
+        None => Ok(Removed::default()),
+        Some(file) => Ok(serde_json::from_slice(&ctx.bucket::<Files>().get(removed_path(index, file)).await?.bytes)?),
     }
 }
 
@@ -256,16 +310,8 @@ async fn fetch(ctx: &Ctx, index: &str, run: &[Batch]) -> Result<Vec<Bytes>> {
     Ok(out)
 }
 
-/// What happens to each document of a run: its new content, or `None` to delete it. The latest
-/// change wins.
-fn parse(files: &[Bytes]) -> Result<BTreeMap<String, Option<Document>>> {
-    let mut out = BTreeMap::new();
-    for f in files {
-        let c = serde_json::from_slice::<Changes>(f)?;
-        out.extend(c.put.into_iter().map(|d| (d.id.clone(), Some(d))));
-        out.extend(c.delete.into_iter().map(|id| (id, None)));
-    }
-    Ok(out)
+fn parse(files: &[Bytes]) -> Result<Vec<Changes>> {
+    files.iter().map(|f| Ok(serde_json::from_slice(f)?)).collect()
 }
 
 /// Removes batches that the manifest covers: the file first, so that a crash in between leaves the

@@ -106,7 +106,10 @@ async fn add(rt: &LocalRuntime, docs: &[Value]) -> u64 {
 }
 
 async fn change(rt: &LocalRuntime, put: &[Value], delete: &[&str]) -> u64 {
-    let req = json!({ "put": put, "delete": delete });
+    send(rt, json!({ "put": put, "delete": delete })).await
+}
+
+async fn send(rt: &LocalRuntime, req: Value) -> u64 {
     call(rt, RawRequest::post("/indexes/notes/documents").json(&req), 202).await.body_json::<Accepted>().unwrap().sequence
 }
 
@@ -123,7 +126,7 @@ async fn stored(rt: &LocalRuntime) -> BTreeSet<String> {
 /// Exactly the files that the manifest lists.
 fn listed(m: &Manifest) -> BTreeSet<String> {
     let deletes = m.segments.iter().filter_map(|s| s.deletes.as_ref()).map(|d| deletes_path("notes", d.file));
-    m.segments.iter().map(|s| segment_path("notes", s.id)).chain(deletes).collect()
+    m.segments.iter().map(|s| segment_path("notes", s.id)).chain(deletes).chain(m.removed.map(|id| removed_path("notes", id))).collect()
 }
 
 /// Runs the hourly clean-up when everything unused is old enough.
@@ -204,7 +207,7 @@ async fn bad_requests_are_refused() {
     let other = json!({ "fields": { "title": { "type": "keyword" } } });
     call(&rt, RawRequest::put("/indexes/notes").json(&other), 409).await;
     call(&rt, RawRequest::put("/indexes/No").json(&other), 400).await;
-    for fields in [json!({}), json!({ "id": { "type": "text" } }), json!({ "a b": { "type": "text" } }),
+    for fields in [json!({}), json!({ "id": { "type": "text" } }), json!({ "version": { "type": "keyword" } }), json!({ "a b": { "type": "text" } }),
         json!({ "a": { "type": "text", "boost": 0 } }), json!({ "a": { "type": "text", "language": "klingon" } }),
         json!({ "a": { "type": "text", "sortable": true } })] {
         call(&rt, RawRequest::put("/indexes/other").json(&json!({ "fields": fields })), 400).await;
@@ -213,11 +216,14 @@ async fn bad_requests_are_refused() {
 
     let docs = "/indexes/notes/documents";
     for doc in [json!({ "id": "" }), json!({ "title": "no id" }), json!({ "id": "a", "color": "red" }),
-        json!({ "id": "a", "title": 3 }), json!({ "id": "a", "created": "yesterday" }), json!({ "id": "a", "owner": [1] })] {
+        json!({ "id": "a", "title": 3 }), json!({ "id": "a", "version": "7" }), json!({ "id": "a", "version": -1 }), json!({ "id": "a", "created": "yesterday" }), json!({ "id": "a", "owner": [1] })] {
         call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "fine" }, doc] })), 400).await;
     }
     call(&rt, RawRequest::post(docs).json(&json!({ "put": [] })), 400).await;
     call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a" }], "delete": ["b", "a"] })), 400).await;
+    for delete in [json!([{ "id": "a", "version": 2 }]), json!([{ "id": "b" }]), json!([{ "id": "b", "version": "2" }]), json!([3])] {
+        call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a" }], "delete": delete })), 400).await;
+    }
     call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a" }], "remove": ["b"] })), 400).await;
     call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a", "body": "x".repeat(1_000_001) }] })), 413).await;
     assert_eq!(info(&rt).await.accepted, 0);
@@ -350,7 +356,7 @@ async fn a_crash_after_any_step_loses_nothing() {
         for b in 0..7 {
             let put = [json!({ "id": format!("a{b}"), "body": "kestrel" }), json!({ "id": "same", "body": format!("kestrel v{b}") })];
             let gone = format!("a{}", (b - 2).max(0));
-            let delete = if b >= 2 { vec![&gone] } else { vec![] };
+            let delete = if b >= 2 { vec![json!({ "id": gone, "version": 1 })] } else { vec![] };
             let req = json!({ "put": put, "delete": delete });
             let before = CRASHED.with_borrow(|c| c.len());
             let res = rt.call(RawRequest::post("/indexes/notes/documents").json(&req)).await;
@@ -488,13 +494,17 @@ async fn races_always_end_in_the_right_version() {
             if put.is_empty() && delete.is_empty() {
                 continue;
             }
-            let docs: Vec<_> = put.keys().map(|id| json!({ "id": id, "title": format!("r{round}"), "body": "kestrel" })).collect();
+            let mut docs: Vec<_> = put.keys().map(|id| json!({ "id": id, "title": format!("r{round}"), "body": "kestrel" })).collect();
+            let mut delete_list: Vec<_> = delete.iter().map(|id| json!(id)).collect();
+            if seed % 2 == 1 {
+                docs.iter_mut().for_each(|d| d["version"] = json!(round));
+                delete_list = delete.iter().map(|id| json!({ "id": id, "version": round })).collect();
+            }
             let run = |ctx: Ctx| async move { crate::indexing::run(&ctx, IndexBatches { index: "notes".into() }).await };
             let merge = |ctx: Ctx| async move { crate::upkeep::merge(&ctx, "notes").await };
             let clean = |ctx: Ctx| async move { crate::upkeep::clean(&ctx, "notes").await };
-            let delete_list: Vec<_> = delete.iter().map(String::as_str).collect();
             let c = || rt.ctx().clone();
-            let (_, a, b, d, e, f) = futures::join!(change(&rt, &docs, &delete_list), run(c()), merge(c()), run(c()), merge(c()), clean(c()));
+            let (_, a, b, d, e, f) = futures::join!(send(&rt, json!({ "put": docs, "delete": delete_list })), run(c()), merge(c()), run(c()), merge(c()), clean(c()));
             a.and(b).and(d).and(e).and(f).unwrap();
             expected.extend(put.into_keys().map(|id| (id, round)));
             delete.iter().for_each(|id| _ = expected.remove(id));
@@ -686,4 +696,117 @@ async fn another_app_calls_gheppio() {
         async move { call.await.unwrap().error_for_status().unwrap().json::<SearchResponse>().unwrap().hits.len() }
     };
     assert_eq!((search("falcon").await, search("kestrel").await), (1, 0));
+}
+
+/// Changes with and without versions, in any order, against a simple model that applies them one by one.
+#[tokio::test]
+async fn an_older_version_never_wins() {
+    #[derive(Default)]
+    struct State {
+        version: Option<u64>,
+        title: Option<String>,
+    }
+    let (mut ignored, mut kept_deleted, mut merges) = (0, 0, 0);
+    for seed in 0..15 {
+        let rt = runtime();
+        create(&rt).await;
+        let mut r = Random(seed);
+        let mut model: BTreeMap<String, State> = BTreeMap::new();
+        for n in 0..60 {
+            let (mut put, mut delete, mut seen) = (vec![], vec![], BTreeSet::new());
+            for _ in 0..1 + r.below(4) {
+                let id = format!("d{}", r.below(8));
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                // mostly newer ones, but many arrive late or twice
+                let version = (r.below(8) > 0).then(|| (n + r.below(20)) as u64);
+                let title = (r.below(3) > 0).then(|| format!("t{n}"));
+                match (&title, version) {
+                    (Some(t), Some(v)) => put.push(json!({ "id": id, "title": t, "version": v })),
+                    (Some(t), None) => put.push(json!({ "id": id, "title": t })),
+                    (None, Some(v)) => delete.push(json!({ "id": id, "version": v })),
+                    (None, None) => delete.push(json!(id)),
+                }
+                let state = model.entry(id).or_default();
+                if version.is_some() && state.version >= version {
+                    ignored += 1;
+                    kept_deleted += (state.title.is_none() && title.is_some()) as u32;
+                } else {
+                    *state = State { version, title };
+                }
+            }
+            send(&rt, json!({ "put": put, "delete": delete })).await;
+            // sometimes one batch per run, sometimes many
+            if r.below(3) == 0 {
+                rt.drain().await.unwrap();
+                let found: Vec<_> = find(&rt, json!({ "limit": 100 })).await.into_iter().map(|h| (h.id, h.fields["title"].clone())).collect();
+                let wanted: Vec<_> = model.iter().filter_map(|(id, s)| Some((id.clone(), json!(s.title.clone()?)))).collect();
+                assert_eq!(found, wanted, "seed {seed}, batch {n}");
+                merges += current(&rt).await.segments.iter().any(|s| s.documents > 4) as u32;
+            }
+        }
+    }
+    assert!(ignored > 300 && kept_deleted > 50 && merges > 5, "the test does too little: {ignored}, {kept_deleted}, {merges}");
+}
+
+#[tokio::test]
+async fn versioned_deletes_are_remembered_for_a_day() {
+    let rt = runtime();
+    create(&rt).await;
+    let put = |version: u64| json!({ "put": [{ "id": "n1", "version": version, "body": "kestrel" }] });
+    send(&rt, json!({ "delete": [{ "id": "n1", "version": 7 }] })).await; // before the document arrives
+    rt.drain().await.unwrap();
+    rt.advance(23.hours());
+    rt.tick("clean_all").await.unwrap();
+    send(&rt, put(6)).await;
+    rt.drain().await.unwrap();
+    assert_eq!((ids(&rt, "kestrel").await.len(), current(&rt).await.removed.is_some()), (0, true));
+
+    rt.advance(2.hours());
+    send(&rt, json!({ "put": [{ "id": "other" }] })).await;
+    rt.drain().await.unwrap();
+    assert_eq!(current(&rt).await.removed, None);
+    clean_up(&rt).await;
+    assert_eq!(stored(&rt).await, listed(&current(&rt).await));
+    send(&rt, put(6)).await;
+    rt.drain().await.unwrap();
+    assert_eq!(ids(&rt, "kestrel").await, ["n1"]);
+}
+
+/// Replaced documents stay in their segment until a merge, but their versions no longer count.
+#[tokio::test]
+async fn a_change_without_a_version_forgets_the_old_one() {
+    let rt = runtime();
+    create(&rt).await;
+    // enough others that the first segment isn't rewritten at once
+    let filler = |n: u32| json!({ "id": format!("filler{n}"), "body": "swallow" });
+    for put in [
+        json!([filler(1), filler(2), filler(3), { "id": "n1", "body": "one", "version": 7 }]),
+        json!([{ "id": "n1", "body": "two" }]),
+        json!([{ "id": "n1", "body": "three", "version": 6 }]),
+    ] {
+        send(&rt, json!({ "put": put })).await;
+        rt.drain().await.unwrap();
+    }
+    assert_eq!(ids(&rt, "three").await, ["n1"]);
+    assert!(current(&rt).await.segments.iter().any(|s| (s.documents, s.deleted()) == (4, 1)));
+}
+
+/// An indexer that read the manifest earlier may still need the replaced file.
+#[tokio::test]
+async fn an_old_file_of_deletions_stays_for_an_hour() {
+    let rt = runtime();
+    create(&rt).await;
+    let delete = |id: &str| json!({ "delete": [{ "id": id, "version": 1 }] });
+    send(&rt, delete("a")).await;
+    settle(&rt).await;
+    let old = removed_path("notes", current(&rt).await.removed.unwrap());
+    rt.advance(2.hours());
+    send(&rt, delete("b")).await;
+    rt.drain().await.unwrap();
+    crate::upkeep::clean(rt.ctx(), "notes").await.unwrap();
+    assert!(stored(&rt).await.contains(&old));
+    clean_up(&rt).await;
+    assert_eq!(stored(&rt).await, listed(&current(&rt).await));
 }

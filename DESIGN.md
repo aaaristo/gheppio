@@ -80,6 +80,8 @@ POST /indexes/notes/search
   or equal version than the stored one is ignored. A delete can have one too, as
   `{ "id": "n0", "version": 8 }` instead of `"n0"` (section 5).
 - `parent` is a reserved, optional document field: the id of the larger document this one is part of.
+- One request can have at most 1,000 documents and deletes together (to measure), and 6 MB, which is
+  Rondine's limit. More are refused with `413`, because indexing looks each one up in every segment.
 - A document can have at most 1 MB of text (to measure). A larger one is refused with `413` and a
   message that points to passages. Nothing from that request is accepted.
 
@@ -368,7 +370,9 @@ clean-up at the same time with random changes. Still to measure: merges near the
 replacing documents in large indexes, on each cloud.
 
 **Step 3:** version numbers are done locally (2026-12-29). Random changes, late, repeated and without a
-version, must end like a simple model that applies them one by one. Limits are still to do.
+version, must end like a simple model that applies them one by one. A request is limited to 1,000 changes.
+Still to do, once a real cloud has been measured: refusing changes when too many wait, and warning before
+an index gets too large to search.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 

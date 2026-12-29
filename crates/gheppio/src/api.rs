@@ -91,6 +91,9 @@ async fn info(ctx: &Ctx, index: String) -> ApiResult<IndexInfo> {
     })
 }
 
+/// Most documents to add and delete in one request. Indexing looks each of them up in every segment.
+pub const MAX_CHANGES: usize = 1_000;
+
 /// Rondine sends this with calls between apps, the same for every attempt.
 const CALL_ID_HEADER: &str = "rondine-call-id";
 
@@ -100,6 +103,13 @@ pub async fn add_documents(ctx: Ctx, Path(index): Path<String>, headers: HeaderM
     let (_, m) = manifest(&ctx, &index).await?;
     if req.put.is_empty() && req.delete.is_empty() {
         return Err(ApiError::bad_request("`put` and `delete` are both empty"));
+    }
+    let changes = req.put.len() + req.delete.len();
+    if changes > MAX_CHANGES {
+        return Err(Error::limit_exceeded(format!(
+            "`put` and `delete` have {changes} entries together, the limit is {MAX_CHANGES}; send them in several requests"
+        ))
+        .into());
     }
     let put: BTreeSet<_> = req.put.iter().map(|d| &d.id).collect();
     if let Some(id) = req.delete.iter().map(|d| d.id()).find(|id| put.contains(id)) {

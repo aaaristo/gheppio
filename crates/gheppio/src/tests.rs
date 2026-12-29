@@ -226,7 +226,12 @@ async fn bad_requests_are_refused() {
     }
     call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a" }], "remove": ["b"] })), 400).await;
     call(&rt, RawRequest::post(docs).json(&json!({ "put": [{ "id": "a", "body": "x".repeat(1_000_001) }] })), 413).await;
+    // the limit counts both lists together
+    let many = |deletes: usize| json!({ "put": [{ "id": "a" }], "delete": (0..deletes).map(|n| format!("d{n}")).collect::<Vec<_>>() });
+    let res = call(&rt, RawRequest::post(docs).json(&many(1_000)), 413).await;
+    assert!(res.body_text().contains("1001 entries"), "{}", res.body_text());
     assert_eq!(info(&rt).await.accepted, 0);
+    call(&rt, RawRequest::post(docs).json(&many(999)), 202).await;
 
     let search = "/indexes/notes/search";
     for (req, status) in [

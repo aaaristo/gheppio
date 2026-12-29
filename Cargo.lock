@@ -540,6 +540,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gheppio-deploy"
+version = "0.0.0"
+dependencies = [
+ "gheppio",
+ "rondine-deploy",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1316,9 +1324,9 @@ dependencies = [
 
 [[package]]
 name = "rondine"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d7f9dcb174e281baeaa310fe5ce78ffdd50f2ed67fe03d63a557c2fdcd742d4"
+checksum = "1114a94acc8ae73ee431cb6e51d6962c7048e6755f2589df2f325d1babcbe4f1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1331,10 +1339,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "rondine-fetch"
-version = "0.0.5"
+name = "rondine-deploy"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c1e37c54aa584546fbec0a1c5fc5cfee47e8b60f668f9a8c9e2c45f0eff9fda"
+checksum = "9defa453bfb7c38c93ac93a76919c2db756b28d970644705cb3f2d7164881247"
+dependencies = [
+ "rondine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rondine-fetch"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6299781e6c4f1eaac38c42ada1eb2b1b31f1c822c4ffbfbc3820a90266d0dd"
 dependencies = [
  "reqwest",
  "rondine",
@@ -1342,9 +1361,9 @@ dependencies = [
 
 [[package]]
 name = "rondine-local"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb3c52db778f9cfd857b86e976ab696da285d01c73716d70a52819c4efa3923d"
+checksum = "c7b3e9c4bced5b2e357b08446e0fff98d254438fc4f4f0bd354ebeabaecf44d0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1367,9 +1386,9 @@ dependencies = [
 
 [[package]]
 name = "rondine-macros"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f319a690c15d3edd24a4ea78314f34eccdd74a225c66f9267c729af422f2b21f"
+checksum = "9d17261af0e290f6e3b62f3bd123d55ecbe6806721deb3e6f7727ce8d19c1c8c"
 dependencies = [
  "proc-macro2",
  "quote",

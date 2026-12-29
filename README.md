@@ -9,7 +9,7 @@ hovers in place while it searches the ground below. Say "GEP-pyo", with a hard G
 them. It hasn't been tested on a real cloud yet.
 
 **Private by design.** Gheppio serves your other Rondine apps, not browsers. It doesn't check who is
-calling, so always deploy it with `Env::new().private()`: then the cloud only lets in your apps.
+calling: the cloud only lets in your apps, because `gheppio-deploy` makes every deployment private.
 
 ```http
 PUT  /indexes/notes            { "fields": { "title": { "type": "text", "boost": 2, "stored": true },
@@ -30,6 +30,22 @@ let query = json!({ "query": "kestrel*", "filter": { "owner": "ada" } });
 let found: serde_json::Value =
     ctx.app("gheppio").post("/indexes/notes/search").json(&query).await?.error_for_status()?.json()?;
 ```
+
+## Deploying
+
+Not tried on a real account yet. You need Docker and Rondine's command
+(`cargo install rondine-cli --locked`). Your account stays out of the source:
+
+```sh
+export GHEPPIO_AWS_ACCOUNT=123456789012 GHEPPIO_AWS_REGION=eu-west-1 GHEPPIO_AWS_PROFILE=my-profile
+rondine preview aws   # shows what would be created, changes nothing
+rondine up aws        # asks, then creates it
+```
+
+An app that calls Gheppio runs in the same account and region, and says where to find it in its own
+deploy crate: `Env::new().callee("gheppio", callee("aws", "aws"))`.
+
+## Development
 
 Run the tests with `cargo test`. [`DESIGN.md`](DESIGN.md) explains how it works and what comes next.
 

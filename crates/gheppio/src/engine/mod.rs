@@ -8,12 +8,13 @@ mod query;
 mod schema;
 mod search;
 mod text;
+pub mod vectors;
 
 pub use deleted::{deleted_since, Deleted};
 pub use document::Document;
 pub use pack::PackDirectory;
-pub use schema::{FieldType, IndexSchema};
-pub use search::{find, Found, Hit, Search, SearchRequest};
+pub use schema::{FieldType, IndexSchema, Meaning};
+pub use search::{find, Found, Hit, Match, Search, SearchRequest, MAX_LIMIT};
 pub use text::TEXT_RULES;
 
 use rondine::{Error, Result};
@@ -137,7 +138,7 @@ mod tests {
         for query in ["w0", "w1 w300 w4000", "\"w0 w1\"", "\"w0 w0\" w17", "w1 -w0", "w1 -\"w0 w1\"", "w199*", "title:w2 body:w9000", "", "-w0", "nothing"] {
             for filter in [None, Some("o3")] {
                 let filter: BTreeMap<_, _> = filter.map(|o| ("owner".to_string(), o.to_string())).into_iter().collect();
-                let request = SearchRequest { query: query.into(), filter: filter.clone(), limit: Some(20), at_least: None };
+                let request = SearchRequest { query: query.into(), filter: filter.clone(), limit: Some(20), ..Default::default() };
                 let mut search = Search::new(&schema, &request).unwrap();
                 for p in &packed {
                     search.add(PackDirectory::from_footer(p.bytes.len(), &p.bytes[p.bytes.len() - p.footer..]).unwrap(), Deleted::none(p.documents));
@@ -157,7 +158,7 @@ mod tests {
                 };
                 assert!(rounds <= 5, "{query}: {rounds} rounds");
 
-                let plan = query::Plan::new(&compiled, query, &filter).unwrap();
+                let plan = query::Plan::new(&compiled, query, &filter, false).unwrap();
                 let mut words = query::Expansions::new();
                 for p in plan.prefixes() {
                     let all = documents.iter().flat_map(|d| {

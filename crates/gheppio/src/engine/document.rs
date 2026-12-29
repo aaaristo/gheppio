@@ -77,6 +77,11 @@ impl Document {
         Ok(())
     }
 
+    /// The texts of these fields, one per line.
+    pub fn text(&self, fields: &[String]) -> String {
+        fields.iter().filter_map(|f| self.fields.get(f)?.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
     pub(super) fn to_tantivy(&self, c: &Compiled) -> Result<TantivyDocument> {
         let mut d = TantivyDocument::default();
         d.add_text(c.id, &self.id);

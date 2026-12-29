@@ -16,6 +16,12 @@ impl Deleted {
         Deleted { bits: vec![0; documents.div_ceil(64) as usize], documents }
     }
 
+    pub fn all(documents: u32) -> Self {
+        let mut out = Self::none(documents);
+        (0..documents).for_each(|d| out.insert(d));
+        out
+    }
+
     /// Size of the file for a segment with this many documents.
     pub fn file_size(documents: u32) -> u64 {
         documents.div_ceil(64) as u64 * 8
@@ -39,6 +45,22 @@ impl Deleted {
 
     pub fn insert(&mut self, doc: u32) {
         self.bits[doc as usize / 64] |= 1 << (doc % 64);
+    }
+
+    pub fn remove(&mut self, doc: u32) {
+        self.bits[doc as usize / 64] &= !(1 << (doc % 64));
+    }
+
+    /// The numbers that the remaining documents get in a merge, starting from `first`.
+    pub fn numbers_after(&self, first: u32) -> Vec<Option<u32>> {
+        let mut next = first;
+        let number = |doc| {
+            (!self.contains(doc)).then(|| {
+                next += 1;
+                next - 1
+            })
+        };
+        (0..self.documents).map(number).collect()
     }
 
     pub fn count(&self) -> u32 {

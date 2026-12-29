@@ -9,8 +9,10 @@
 //   here names or detects a cloud.
 
 mod api;
+mod embedder;
 mod engine;
 mod indexing;
+mod meaning;
 mod model;
 mod searching;
 mod upkeep;
@@ -33,6 +35,8 @@ pub fn app() -> App {
         .on_message(indexing::index_batches)
         .on_message(upkeep::merge_segments)
         .on_message(upkeep::clean_index)
+        .on_message(embedder::fetch_model)
+        .on_message(meaning::embed_texts)
         .schedule(indexing::requeue_waiting)
         .schedule(upkeep::clean_all)
 }

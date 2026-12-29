@@ -530,10 +530,12 @@ name = "gheppio"
 version = "0.0.1"
 dependencies = [
  "futures",
+ "gheppio-embed",
  "rondine",
  "rondine-local",
  "serde",
  "serde_json",
+ "sha2",
  "tantivy",
  "tokio",
  "unicode-segmentation",

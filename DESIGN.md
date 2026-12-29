@@ -1,7 +1,7 @@
 # Gheppio design
 
 Status: draft, 2026-12-29. Steps 0 to 2 of the plan and the version numbers of step 3 exist (section 14),
-tested locally and on AWS. Search by meaning (section 12) is a proposal. The sizes marked "to measure" are starting guesses.
+tested locally and on AWS. Search by meaning (section 12) works locally. The sizes marked "to measure" are starting guesses.
 
 ## 1. Summary
 
@@ -32,7 +32,6 @@ collections, without running or paying for a search cluster.
 - Access from browsers, or from anything else that isn't a Rondine app (section 9)
 - Search-as-you-type speed. Object storage is too slow for a guaranteed few milliseconds.
 - Analytics and aggregations over large result sets
-- Search by meaning. It comes next (section 12)
 - One index shared by several clouds (section 11)
 - Very large indexes. The first target is 1 GB of index files per index. AWS was
   measured up to 400 MB (section 14). On Cloudflare we recommend at most about 120 MB for now, because cold
@@ -242,7 +241,7 @@ Scores can differ in the last digit between platforms, because BM25 uses a logar
 platform's maths library rounds slightly differently. Two clouds with the same documents can also
 have merged at different times, which changes the statistics while deleted documents still count.
 
-**Limits per search** (to measure): 100 results, 10 terms, 1,000 matches for one `prefix*`, and a byte
+**Limits per search** (to measure): 100 results, 20 words, 1,000 matches for one `prefix*`, and a byte
 budget. A search that exceeds the budget fails with a clear error and never returns partial results
 silently.
 
@@ -325,7 +324,7 @@ others only search. This needs copying between clouds, which Rondine doesn't hav
 
 ## 12. Search by meaning
 
-Status: proposed, 2026-12-29, not built. Numbers marked "to measure" are starting guesses.
+Status: works locally since 2026-12-29, not tried on a cloud. Numbers marked "to measure" are starting guesses.
 
 A text model turns each document into a **vector**, 384 numbers that stand for its meaning. Texts with a
 similar meaning have similar vectors, even without a word in common or in different languages. It is an
@@ -351,7 +350,8 @@ POST /indexes/notes/search
   match are found, and never fewer than exist.
 - **`-excluded` words also exclude documents by meaning.** The model gets the rest of the query as plain
   text, without quotes, `*` and field names. Clauses on keyword and date fields apply to words only. If
-  nothing is left for the model, `meaning` answers `400` and `both` searches by words.
+  nothing is left for the model, `meaning` answers `400` and `both` searches by words. The limit of 20 words
+  doesn't apply to `meaning`.
 - **`without_vector`** counts documents that can't be found by meaning yet. `at_least` waits for words only.
 - **There is always a nearest document.** A search by meaning returns hits even if nothing fits, and no fixed
   score separates good from bad ones: unrelated texts still get about 0.7.
@@ -399,8 +399,9 @@ A segment's entry in the manifest gets the ids and counts of its `texts` file an
 they never change, and are retired and cleaned up in the same way (section 7).
 
 **Vectors are not inside the segment file**, because the segment is finished long before they are. A `vectors`
-file has the document numbers, then the vectors with 8-bit numbers and a scale (388 bytes each), and last a
-hash of each text, which searches don't read. 100,000 passages take about 41 MB.
+file has a row per document, with its number, a scale and the vector in 8-bit numbers (392 bytes), and at the end
+a hash of each text, which most searches don't read. One file can serve several segments. 100,000 passages take
+about 41 MB.
 
 | Event | What happens to vectors |
 |---|---|
@@ -416,8 +417,10 @@ vectors. Others keep format 2.
 
 1. **Indexing** works as before, and documents are searchable by words within seconds. The same run copies
    the vectors of unchanged texts and writes the others to the segment's `texts` file, the first 8 KB of each.
-2. It queues four `embed-texts` messages, numbered 0 to 3 (to measure). Each takes only texts whose hash falls to
-   its number, so they work in parallel without a lock.
+2. The texts are divided into four shares (to measure) by their hash, and it queues an `embed-texts` message for each
+   share that got some. A row `embedding#{share}` says which chain of messages works on a share, for 5 minutes after
+   each run. Others leave it alone, so that nothing is embedded twice. Before giving the share up, a chain
+   looks once more for texts that arrived at the last moment.
 3. A run embeds up to 2,500 tokens, about five long passages, and writes them to a `vectors` file. The limit is in
    tokens because a Worker's clock stands still while it computes, and a run may use 30 seconds there.
 4. It replaces the manifest if it hasn't changed. Otherwise it reads it again and looks for its texts, by hash,
@@ -427,7 +430,8 @@ vectors. Others keep format 2.
 
 **No document can be lost**, because it is in the index before the model sees it:
 
-- A crash or lost message leaves the text waiting. The schedule that looks for waiting batches queues it again.
+- A crash or lost message leaves the text waiting. The hourly clean-up queues it again, and asks for missing parts of
+  the model.
 - Tries are counted before the work starts, as for batches. After three, texts are embedded one at a time. After six,
   a text is set aside: found by words only, and reported by `GET /indexes/{index}`.
 - A bucket that can't be reached, or a model that hasn't arrived, doesn't count as a try.
@@ -438,10 +442,10 @@ long passages would take about a day with four runs in parallel. Short texts are
 ### Searching
 
 1. Read the manifest. Turn the query into a vector while the footers are fetched.
-2. Find the documents that `filter` and `-excluded` allow. Without them, only the `deletes` files count.
+2. Find the documents that `filter` and `-excluded` allow, and read their order by `id`, for equal scores.
 3. Read the `vectors` files in pieces of 4 MB, compare, keep the best 100 and release the piece. Memory stays the same
    however large the index is. If a filter leaves few documents, only their part of the file is read.
-4. For `both`, search by words as before and combine the two lists.
+4. For `both`, combine the list with that of the search by words, which ran while the query became a vector.
 5. Fetch stored fields for the final hits.
 
 **Comparing with all vectors is exact, and good enough up to about 100,000 passages** (to measure). Comparing
@@ -526,7 +530,10 @@ not yet measured again on AWS:
   of a 10 MB segment instead of 2 MB or more, for one more round.
 - **14,000 `deletes` files for 290 batches**, one per batch and segment, were most of the cost. Now a batch writes one.
 
-**Step 5:** Tantivy and the model fit together in Cloudflare's local runtime (2026-12-29, section 12).
+**Step 5:** Tantivy and the model fit together in Cloudflare's local runtime, and search by meaning works locally
+(2026-12-29, section 12). Its results equal an exact comparison, with a fake model and with the real one, and crashes
+and races lose no vector. Still to measure on Cloudflare and AWS: memory, time per passage, and how long searches
+wait while the same Worker embeds.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 

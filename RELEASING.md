@@ -1,6 +1,6 @@
 # Releasing
 
-Only the `gheppio` crate is published. Commit messages decide the next version.
+The crates `gheppio-embed` and `gheppio` are published, always with the same version. Commit messages decide the next version.
 
 ## Commit messages
 
@@ -22,7 +22,7 @@ Other types: `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `revert
    Edit the changelog there if you like.
 2. Merge it when you want to release. `.github/workflows/release.yml` sees a version without a tag and
    runs the whole CI.
-3. Approve the `crates-io` deployment when GitHub asks. The crate is published, then the tag and the
+3. Approve the `crates-io` deployment when GitHub asks. The crates are published, then the tag and the
    GitHub release are created.
 
 If a job fails, re-run it: a version that is already published is skipped. A published
@@ -48,7 +48,7 @@ To choose the version yourself, change it in the release pull request: `[workspa
 
 ## The first release
 
-crates.io allows Trusted Publishing only for crates that already exist, so the first version is
+crates.io allows Trusted Publishing only for crates that already exist, so the first version of each crate is
 published by hand:
 
 1. Merge the pull request that sets the version. The release workflow starts and waits for approval.

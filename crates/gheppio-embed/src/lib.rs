@@ -14,6 +14,8 @@ mod file;
 mod math;
 mod tokenizer;
 
+pub use math::dot_bytes;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;

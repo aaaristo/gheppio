@@ -18,7 +18,7 @@ use super::schema::{Compiled, FieldType, ID, PARENT};
 use super::text;
 
 /// Most words in one query, and most different words one `prefix*` may stand for (to measure).
-pub const MAX_WORDS: usize = 10;
+pub const MAX_WORDS: usize = 20;
 pub const MAX_PREFIX_WORDS: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +90,8 @@ pub struct Plan {
     /// Per clause, the fields it looks in with their boosts.
     clauses: Vec<(bool, Vec<(Part, f32)>)>,
     filters: Vec<Term>,
+    /// What the text model should read of the query.
+    pub meaning: String,
 }
 
 type Clauses = Vec<(Occur, Box<dyn Query>)>;
@@ -98,11 +100,20 @@ type Clauses = Vec<(Occur, Box<dyn Query>)>;
 pub type Expansions = BTreeMap<Prefix, BTreeSet<String>>;
 
 impl Plan {
-    pub fn new(c: &Compiled, query: &str, filter: &BTreeMap<String, String>) -> Result<Plan> {
+    /// With `only_restrict`, documents don't need to have the words, only to lack the excluded ones.
+    pub fn new(c: &Compiled, query: &str, filter: &BTreeMap<String, String>, only_restrict: bool) -> Result<Plan> {
         let known = |n: &str| n == ID || n == PARENT || c.fields.contains_key(n);
         let mut clauses = vec![];
         let mut words = 0;
+        let mut meaning: Vec<String> = vec![];
         for clause in parse(query, known) {
+            let is_text = |n: &String| matches!(c.fields.get(n), Some((_, FieldType::Text { .. })));
+            if !clause.excluded && clause.field.as_ref().is_none_or(is_text) {
+                meaning.push(clause.text.clone());
+            }
+            if only_restrict && !clause.excluded {
+                continue;
+            }
             let mut parts = vec![];
             let mut most = 0;
             match &clause.field {
@@ -130,12 +141,17 @@ impl Plan {
             }
             words += most;
             if words > MAX_WORDS {
-                return Err(Error::limit_exceeded(format!("a query can have at most {MAX_WORDS} words")));
+                return Err(Error::limit_exceeded(format!("a search by words can have at most {MAX_WORDS} of them")));
             }
             clauses.push((clause.excluded, parts));
         }
         let filters = filter.iter().map(|(name, v)| exact(c, name, v)).collect::<Result<_>>()?;
-        Ok(Plan { clauses, filters })
+        Ok(Plan { clauses, filters, meaning: meaning.join(" ") })
+    }
+
+    /// Whether it lets every document through.
+    pub fn matches_all(&self) -> bool {
+        self.clauses.is_empty() && self.filters.is_empty()
     }
 
     pub fn prefixes(&self) -> Vec<Prefix> {

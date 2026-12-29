@@ -125,8 +125,7 @@ async fn stored(rt: &LocalRuntime) -> BTreeSet<String> {
 
 /// Exactly the files that the manifest lists.
 fn listed(m: &Manifest) -> BTreeSet<String> {
-    let deletes = m.segments.iter().filter_map(|s| s.deletes.as_ref()).map(|d| deletes_path("notes", d.file));
-    m.segments.iter().map(|s| segment_path("notes", s.id)).chain(deletes).chain(m.removed.map(|id| removed_path("notes", id))).collect()
+    m.files("notes")
 }
 
 /// Runs the hourly clean-up when everything unused is old enough.
@@ -239,7 +238,7 @@ async fn bad_requests_are_refused() {
         (json!({ "query": "a", "limit": 101 }), 400),
         (json!({ "query": "a", "filter": { "body": "a" } }), 400),
         (json!({ "query": "a", "filter": { "color": "a" } }), 400),
-        (json!({ "query": "a b c d e f g h i j k" }), 413),
+        (json!({ "query": "a b c d e f g h i j k l m n o p q r s t u" }), 413),
     ] {
         call(&rt, RawRequest::post(search).json(&req), status).await;
     }
@@ -814,4 +813,495 @@ async fn an_old_file_of_deletions_stays_for_an_hour() {
     assert!(stored(&rt).await.contains(&old));
     clean_up(&rt).await;
     assert_eq!(stored(&rt).await, listed(&current(&rt).await));
+}
+
+thread_local! {
+    /// When set, the small model is used instead of the fake one.
+    static MODEL_FILE: Cell<Option<crate::embedder::File>> = const { Cell::new(None) };
+    static NO_MODEL: Cell<bool> = const { Cell::new(false) };
+    static EMBEDDED: Cell<usize> = const { Cell::new(0) };
+}
+
+pub fn model_file() -> Option<crate::embedder::File> {
+    MODEL_FILE.get()
+}
+
+pub fn fake_model_is_there() -> Result<()> {
+    if NO_MODEL.get() { Err(Error::unavailable("no model")) } else { Ok(()) }
+}
+
+/// A model that finds texts alike if they have words in common.
+fn fake_vector(text: &str) -> Vec<f32> {
+    let mut v = vec![0.01f32; 384];
+    for w in text.to_lowercase().split_whitespace() {
+        let mut r = Random(w.bytes().fold(7, |h, b| h * 31 + b as u64));
+        (0..20).for_each(|_| v[r.below(384)] += 1.0);
+    }
+    let length = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    v.iter().map(|x| x / length).collect()
+}
+
+pub fn fake_embed(text: &str) -> Result<crate::embedder::Embedded> {
+    fake_model_is_there()?;
+    if text.contains("poison") {
+        return Err(Error::internal("the model fails on this"));
+    }
+    EMBEDDED.set(EMBEDDED.get() + 1);
+    let tokens = text.split_whitespace().count();
+    Ok(crate::embedder::Embedded { vector: fake_vector(text), tokens: tokens * 100, cut: tokens > 512 })
+}
+
+async fn create_with_meaning(rt: &LocalRuntime) {
+    let req = json!({
+        "fields": { "title": { "type": "text", "stored": true }, "body": { "type": "text" }, "owner": { "type": "keyword" } },
+        "meaning": { "fields": ["title", "body"] },
+    });
+    call(rt, RawRequest::put("/indexes/notes").json(&req), 200).await;
+}
+
+/// The model's parts are in the bucket as far as `fetch_model` is concerned.
+fn runtime_with_meaning() -> LocalRuntime {
+    let builder = LocalRuntime::builder(crate::app()).manual_clock(Timestamp::from_millis(1_800_000_000_000));
+    builder.fetch_handler(|_| async { Err(Error::unavailable("no network in tests")) }).build().unwrap()
+}
+
+async fn matching(rt: &LocalRuntime, by: &str, query: &str, more: Value) -> Vec<Hit> {
+    let mut req = json!({ "query": query, "match": by, "limit": 100 });
+    req.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    find(rt, req).await
+}
+
+fn names(hits: &[Hit]) -> Vec<&str> {
+    hits.iter().map(|h| h.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn search_by_meaning() {
+    let rt = runtime_with_meaning();
+    create_with_meaning(&rt).await;
+    add(&rt, &[
+        json!({ "id": "n1", "title": "kestrel hover field", "body": "wing", "owner": "ada" }),
+        json!({ "id": "n2", "title": "kestrel nest", "body": "egg tree", "owner": "bob" }),
+        json!({ "id": "n3", "title": "invoice", "owner": "ada" }),
+        json!({ "id": "n4", "owner": "ada" }), // nothing to read
+    ]).await;
+    index(&rt).await;
+    let waiting = |r: &RawResponse| r.body_json::<SearchResponse>().unwrap().without_vector;
+    let search = |by: &'static str| RawRequest::post("/indexes/notes/search").json(&json!({ "query": "hover field", "match": by }));
+    let before = call(&rt, search("both"), 200).await;
+    assert_eq!((waiting(&before), names(&before.body_json::<SearchResponse>().unwrap().hits)), (Some(3), vec!["n1"]), "words don't wait");
+    settle(&rt).await;
+    assert_eq!(waiting(&call(&rt, search("meaning"), 200).await), Some(0));
+    assert_eq!(waiting(&call(&rt, search("words"), 200).await), None);
+
+    let hits = matching(&rt, "meaning", "hover field wing", json!({})).await;
+    assert_eq!((names(&hits)[0], hits.len()), ("n1", 3));
+    assert!(hits[0].score > 0.7 && hits[0].score < 1.001 && hits[0].fields["title"] == "kestrel hover field", "{hits:?}");
+    assert_eq!(names(&matching(&rt, "meaning", "hover field", json!({ "filter": { "owner": "bob" } })).await), ["n2"]);
+    assert_eq!(names(&matching(&rt, "meaning", "kestrel -egg", json!({ "limit": 1 })).await), ["n1"]);
+    assert_eq!(names(&matching(&rt, "meaning", "egg tree -kes*", json!({})).await), ["n3"]);
+    // found by both, then by meaning only
+    let hits = matching(&rt, "both", "nest egg", json!({})).await;
+    assert_eq!((names(&hits)[0], hits[0].score, hits.len()), ("n2", 2.0 / 61.0, 3));
+    // nothing for the model to read
+    assert_eq!(names(&matching(&rt, "both", "owner:ada -hover", json!({})).await), ["n3", "n4"]);
+    for bad in [json!({ "match": "meaning" }), json!({ "match": "meaning", "query": "owner:ada" }), json!({ "match": "sound", "query": "x" })] {
+        call(&rt, RawRequest::post("/indexes/notes/search").json(&bad), 400).await;
+    }
+    let long = vec!["word"; 30].join(" ");
+    matching(&rt, "meaning", &long, json!({})).await;
+    call(&rt, RawRequest::post("/indexes/notes/search").json(&json!({ "query": long })), 413).await;
+
+    let i = info(&rt).await.meaning.unwrap();
+    assert_eq!((i.waiting, i.cut, i.failed, i.model.as_str()), (0, 0, 0, "multilingual-e5-small-1"));
+    call(&rt, RawRequest::put("/indexes/notes").json(&json!({ "fields": { "title": { "type": "text" } } })), 409).await;
+    for fields in [json!([]), json!(["none"]), json!(["owner"]), json!(["title", "title"])] {
+        let req = json!({ "fields": { "title": { "type": "text" }, "owner": { "type": "keyword" } }, "meaning": { "fields": fields } });
+        call(&rt, RawRequest::put("/indexes/other").json(&req), 400).await;
+    }
+    let plain = json!({ "fields": { "title": { "type": "text" } } });
+    call(&rt, RawRequest::put("/indexes/plain").json(&plain), 200).await;
+    call(&rt, RawRequest::post("/indexes/plain/search").json(&json!({ "query": "x", "match": "both" })), 400).await;
+}
+
+/// The nearest documents must be those of a plain comparison with all, however they are stored.
+#[tokio::test]
+async fn nearest_equals_an_exact_comparison() {
+    use crate::engine::vectors::{Query, Vector, Vectors, ROW};
+    let (many, one) = (runtime_with_meaning(), runtime_with_meaning());
+    create_with_meaning(&many).await;
+    create_with_meaning(&one).await;
+    let mut r = Random(11);
+    let mut all: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for round in 0..30 {
+        let mut put = BTreeMap::new();
+        for _ in 0..12 {
+            let n = 1 + r.below(5);
+            put.insert(format!("d{:03}", r.below(250)), (r.words(n).join(" "), format!("o{}", r.below(if round % 2 == 0 { 3 } else { 60 }))));
+        }
+        let delete: Vec<String> = (0..3).map(|_| format!("d{:03}", r.below(250))).filter(|d| !put.contains_key(d)).collect();
+        let docs: Vec<_> = put.iter().map(|(id, (t, o))| json!({ "id": id, "title": t, "owner": o })).collect();
+        change(&many, &docs, &delete.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        if round % 3 != 0 {
+            many.drain().await.unwrap();
+        }
+        all.extend(put);
+        delete.iter().for_each(|d| _ = all.remove(d));
+    }
+    settle(&many).await;
+    add(&one, &all.iter().map(|(id, (t, o))| json!({ "id": id, "title": t, "owner": o })).collect::<Vec<_>>()).await;
+    settle(&one).await;
+    assert!(info(&many).await.segments > 1);
+    assert_eq!((info(&many).await.meaning.unwrap().waiting, info(&one).await.segments), (0, 1));
+
+    for n in 0..120 {
+        let words = 1 + r.below(4);
+        let query = r.words(words).join(" ");
+        let owner = (n % 3 != 0).then(|| format!("o{}", r.below(if n % 2 == 0 { 3 } else { 60 })));
+        let limit = [1, 7, 100][r.below(3)];
+        let q = Query::new(&fake_vector(&query));
+        let mut expected = vec![];
+        for (id, (text, o)) in &all {
+            if owner.as_ref().is_none_or(|w| w == o) {
+                let (mut v, mut bytes) = (Vectors::default(), vec![]);
+                v.insert(0, [0; 16], Vector::new(&fake_vector(text), false));
+                v.write(&mut bytes);
+                q.compare(&bytes[..ROW], |_, score| expected.push((id.clone(), score)));
+            }
+        }
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected.truncate(limit);
+        let filter = owner.map_or(json!({}), |o| json!({ "owner": o }));
+        for rt in [&many, &one] {
+            let hits = matching(rt, "meaning", &query, json!({ "limit": limit, "filter": filter })).await;
+            assert_eq!(hits.into_iter().map(|h| (h.id, h.score)).collect::<Vec<_>>(), expected, "{query} {filter}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_text_is_embedded_once() {
+    let rt = runtime_with_meaning();
+    create_with_meaning(&rt).await;
+    let doc = |n: usize, owner: &str| json!({ "id": format!("d{n}"), "title": format!("word{n}"), "owner": owner });
+    for n in 0..4 {
+        add(&rt, &[doc(n, "ada"), doc(n + 10, "ada")]).await;
+        settle(&rt).await;
+    }
+    assert_eq!((EMBEDDED.get(), info(&rt).await.segments), (8, 1), "a merge embeds nothing");
+    // another owner, the same text; and one new text
+    add(&rt, &[doc(1, "bob"), doc(2, "bob"), json!({ "id": "d3", "title": "other" })]).await;
+    settle(&rt).await;
+    assert_eq!((EMBEDDED.get(), info(&rt).await.meaning.unwrap().waiting), (9, 0));
+    EMBEDDED.set(0);
+    assert_eq!(names(&matching(&rt, "meaning", "word2", json!({ "limit": 1 })).await), ["d2"]);
+    assert_eq!(names(&matching(&rt, "meaning", "other", json!({ "limit": 1 })).await), ["d3"]);
+    assert_eq!(matching(&rt, "meaning", "word3", json!({})).await.len(), 8);
+}
+
+#[tokio::test]
+async fn a_text_the_model_fails_on_is_set_aside() {
+    let rt = runtime_with_meaning();
+    create_with_meaning(&rt).await;
+    let docs: Vec<_> = (0..30).map(|n| json!({ "id": format!("d{n:02}"), "title": if n == 9 { "poison".into() } else { format!("word{n}") } })).collect();
+    add(&rt, &docs).await;
+    settle(&rt).await;
+    let i = info(&rt).await.meaning.unwrap();
+    assert_eq!((i.waiting, i.failed), (0, 1));
+    assert_eq!(matching(&rt, "meaning", "word3", json!({})).await.len(), 29);
+    assert_eq!(names(&matching(&rt, "words", "poison", json!({})).await), ["d09"]);
+    assert!(rt.dead_letters().unwrap().iter().all(|d| d.queue == "fetch-model"));
+}
+
+#[tokio::test]
+async fn documents_wait_for_the_model() {
+    let rt = runtime_with_meaning();
+    NO_MODEL.set(true);
+    create_with_meaning(&rt).await;
+    add(&rt, &[json!({ "id": "n1", "title": "kestrel" })]).await;
+    settle(&rt).await;
+    assert_eq!(ids(&rt, "kestrel").await, ["n1"]);
+    let search = || RawRequest::post("/indexes/notes/search").json(&json!({ "query": "kestrel", "match": "both" }));
+    call(&rt, search(), 503).await;
+    assert_eq!(info(&rt).await.meaning.unwrap().waiting, 1);
+    // all messages are used up; the hourly clean-up asks again
+    settle(&rt).await;
+    NO_MODEL.set(false);
+    settle(&rt).await;
+    assert_eq!(info(&rt).await.meaning.unwrap().waiting, 1);
+    clean_up(&rt).await;
+    let i = info(&rt).await.meaning.unwrap();
+    assert_eq!((i.waiting, i.failed), (0, 0));
+    call(&rt, search(), 200).await;
+}
+
+/// As `a_crash_after_any_step_loses_nothing`, for the steps that make vectors.
+#[tokio::test]
+async fn a_crash_loses_no_vector() {
+    let mut steps = BTreeSet::new();
+    for n in 0.. {
+        assert!(n < 600, "the steps don't end");
+        let rt = runtime_with_meaning();
+        create_with_meaning(&rt).await;
+        CRASHED.take();
+        CRASH.set(Some(Crash::After(n)));
+        let mut expected = BTreeMap::new();
+        for b in 0..8 {
+            let mut put: Vec<_> = (0..3).map(|i| (format!("a{b}{i}"), format!("w{b}{i}"))).collect();
+            put.push(("same".into(), format!("v{b}")));
+            let docs: Vec<_> = put.iter().map(|(id, t)| json!({ "id": id, "title": t })).collect();
+            let gone = if b == 0 { "none".into() } else { format!("a{}0", b - 1) };
+            let before = CRASHED.with_borrow(|c| c.len());
+            let res = rt.call(RawRequest::post("/indexes/notes/documents").json(&json!({ "put": docs, "delete": [gone] }))).await;
+            if res.status.as_u16() == 202 || CRASHED.with_borrow(|c| c[before..].contains(&"accept: batch noted")) {
+                expected.remove(&gone);
+                expected.extend(put);
+            }
+            if b % 3 != 0 {
+                let _ = rt.drain().await;
+            }
+        }
+        settle(&rt).await;
+        clean_up(&rt).await;
+        clean_up(&rt).await;
+        let crashed = CRASHED.take();
+        let Some(at) = crashed.first() else {
+            assert!(CRASH.take().is_some());
+            break;
+        };
+        steps.insert(*at);
+        let i = info(&rt).await;
+        let meaning = i.meaning.unwrap();
+        assert_eq!((i.documents as usize, meaning.waiting, meaning.failed), (expected.len(), 0, 0), "after a crash at step {n}, `{at}`");
+        let found = matching(&rt, "meaning", "x", json!({})).await;
+        let found: BTreeMap<_, _> = found.iter().map(|h| (h.id.clone(), h.fields["title"].as_str().unwrap().to_string())).collect();
+        assert_eq!(found, expected, "after a crash at step {n}, `{at}`");
+        for (id, text) in &expected {
+            assert_eq!(names(&matching(&rt, "meaning", text, json!({ "limit": 1 })).await), [id], "after a crash at step {n}, `{at}`");
+        }
+        assert!(rt.dead_letters().unwrap().iter().all(|d| d.queue == "fetch-model"));
+        assert_eq!(stored(&rt).await, listed(&current(&rt).await), "after a crash at step {n}, `{at}`");
+        let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).await.unwrap();
+        let rows: Vec<_> = rows.items.iter().map(|r| r.item.as_str()).filter(|i| *i != TRIAL).collect();
+        assert_eq!(rows, [COUNTER, MANIFEST], "{at}");
+    }
+    for step in ["embed: started", "embed: hold given up", "embed: try noted", "embed: vectors made", "embed: vectors uploaded", "embed: manifest replaced", "merge: vectors uploaded"] {
+        assert!(steps.contains(step), "never stopped at `{step}`");
+    }
+}
+
+#[tokio::test]
+async fn races_lose_no_vector() {
+    for seed in 0..12 {
+        let rt = LocalRuntime::builder(crate::app()).chaos(true).fetch_handler(|_| async { Err(Error::unavailable("no network")) }).build().unwrap();
+        create_with_meaning(&rt).await;
+        let mut r = Random(seed);
+        TURNS.set(Some(Random(seed + 1000)));
+        let mut expected: BTreeMap<String, String> = BTreeMap::new();
+        for round in 0..20 {
+            // few different texts, so that many documents share one
+            let put: BTreeMap<_, _> = (0..1 + r.below(5)).map(|_| (format!("d{:02}", r.below(30)), format!("t{}", r.below(12)))).collect();
+            let delete: BTreeSet<_> = (0..r.below(3)).map(|_| format!("d{:02}", r.below(30))).filter(|d| !put.contains_key(d)).collect();
+            let docs: Vec<_> = put.iter().map(|(id, t)| json!({ "id": id, "title": t })).collect();
+            let embed = |ctx: Ctx, share: u8| async move {
+                let chain = ctx.ulid();
+                crate::meaning::run(&ctx, EmbedTexts { index: "notes".into(), share, chain }).await
+            };
+            let run = |ctx: Ctx| async move { crate::indexing::run(&ctx, IndexBatches { index: "notes".into() }).await };
+            let merge = |ctx: Ctx| async move { crate::upkeep::merge(&ctx, "notes").await };
+            let clean = |ctx: Ctx| async move { crate::upkeep::clean(&ctx, "notes").await };
+            let c = || rt.ctx().clone();
+            let (_, a, b, d, e, f, g) = futures::join!(
+                send(&rt, json!({ "put": docs, "delete": delete })), run(c()), merge(c()), embed(c(), 0), embed(c(), (round % 4) as u8), clean(c()), run(c())
+            );
+            a.and(b).and(d).and(e).and(f).and(g).unwrap();
+            expected.extend(put);
+            delete.iter().for_each(|id| _ = expected.remove(id));
+        }
+        TURNS.set(None);
+        for _ in 0..200 {
+            rt.drain().await.unwrap();
+            if info(&rt).await.meaning.unwrap().waiting == 0 {
+                break;
+            }
+            // chains that were cut off above still hold their share
+            for share in 0..4 {
+                rt.ctx().table::<Record>().delete(&Record::item("notes", &format!("{EMBEDDING_PREFIX}{share}"))).await.unwrap();
+            }
+            crate::meaning::queue(rt.ctx(), "notes", 0..4).await.unwrap();
+        }
+        let found = matching(&rt, "meaning", "x", json!({})).await;
+        let found: BTreeMap<_, _> = found.iter().map(|h| (h.id.clone(), h.fields["title"].as_str().unwrap().to_string())).collect();
+        assert_eq!(found, expected, "seed {seed}");
+        for text in expected.values().collect::<BTreeSet<_>>() {
+            let mut same: Vec<_> = expected.iter().filter(|(_, t)| *t == text).map(|(id, _)| id.as_str()).collect();
+            same.sort();
+            let hits = matching(&rt, "meaning", text, json!({ "limit": same.len() })).await;
+            assert_eq!(names(&hits), same, "seed {seed}, `{text}`");
+        }
+    }
+}
+
+const TINY: &[u8] = include_bytes!("../../gheppio-embed/tests/tiny.rnem");
+
+/// A real model file with a few words, fetched in parts and loaded by several requests at once.
+#[tokio::test]
+async fn the_model_file() {
+    use gheppio_embed::{Kind, Model, Rows};
+    use sha2::{Digest, Sha256};
+    const PART: usize = 50_001; // words lie across the ends of parts
+    let sums: Vec<&'static str> = TINY.chunks(PART).map(|c| &*Sha256::digest(c).iter().map(|b| format!("{b:02x}")).collect::<String>().leak()).collect();
+    let loaded = Model::len_with(TINY, 200).unwrap();
+    MODEL_FILE.set(Some(crate::embedder::File { name: "tiny", url: "https://example.com/tiny", size: TINY.len() as u64, loaded, part: PART as u64, sums: sums.leak() }));
+
+    let fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = fetches.clone();
+    let rt = LocalRuntime::builder(crate::app())
+        .manual_clock(Timestamp::from_millis(1_800_000_000_000))
+        .fetch_handler(move |req| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async move {
+                let range = req.headers["range"].to_str().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                let (from, to): (usize, usize) = (range.0.parse().unwrap(), range.1.parse().unwrap());
+                let mut body = TINY[from..=to].to_vec();
+                body[0] ^= (n == 2) as u8; // one arrives damaged
+                Ok(rondine::fetch::FetchResponse { status: StatusCode::PARTIAL_CONTENT, headers: HeaderMap::new(), body: body.into() })
+            }
+        })
+        .build()
+        .unwrap();
+    create_with_meaning(&rt).await;
+    let texts = ["How do I pay an invoice?", "Come posso pagare una fattura?", "猫がソファで寝ています。", "القطة تنام"];
+    add(&rt, &texts.iter().enumerate().map(|(i, t)| json!({ "id": format!("n{i}"), "title": t })).collect::<Vec<_>>()).await;
+    settle(&rt).await;
+    create_with_meaning(&rt).await; // asks for the parts again
+    settle(&rt).await;
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), TINY.len().div_ceil(PART) + 1);
+
+    // while segments are built, which takes the model out of memory
+    TURNS.set(Some(Random(5)));
+    let disturb = async {
+        for _ in 0..20 {
+            drop(crate::embedder::building());
+            crate::step("disturb").await.unwrap();
+        }
+    };
+    let all = futures::future::join_all(texts.iter().map(|t| crate::embedder::embed(rt.ctx(), t, Kind::Query)));
+    let (all, _) = futures::join!(all, disturb);
+    TURNS.set(None);
+    let whole = Model::new(TINY.to_vec()).unwrap();
+    for (text, e) in texts.iter().zip(all) {
+        let v = whole.embed(&whole.tokens(text, Kind::Query), &Rows::new()).unwrap();
+        assert_eq!(e.unwrap().vector[..v.len()], v, "{text}");
+    }
+    assert_eq!(matching(&rt, "meaning", texts[1], json!({})).await.len(), 4);
+    assert_eq!(info(&rt).await.meaning.unwrap().waiting, 0);
+    MODEL_FILE.set(None);
+}
+
+/// With the real model: `GHEPPIO_MODEL=file cargo test --release real_model -- --ignored --nocapture`.
+/// Without the variable, it is fetched from where Gheppio fetches it.
+#[tokio::test]
+#[ignore]
+async fn real_model() {
+    MODEL_FILE.set(Some(crate::embedder::FILE));
+    let mut builder = LocalRuntime::builder(crate::app()).manual_clock(Timestamp::from_millis(1_800_000_000_000));
+    if let Some(path) = std::env::var_os("GHEPPIO_MODEL") {
+        let file = Bytes::from(std::fs::read(path).unwrap());
+        builder = builder.fetch_handler(move |req| {
+            let range = req.headers["range"].to_str().unwrap()[6..].split_once('-').map(|(a, b)| a.parse().unwrap()..b.parse::<usize>().unwrap() + 1);
+            let body = file.slice(range.unwrap());
+            async move { Ok(rondine::fetch::FetchResponse { status: StatusCode::PARTIAL_CONTENT, headers: HeaderMap::new(), body }) }
+        });
+    }
+    let rt = builder.build().unwrap();
+    let start = std::time::Instant::now();
+    create_with_meaning(&rt).await;
+    rt.drain().await.unwrap();
+    println!("model fetched in {:?}", start.elapsed());
+    let texts = [
+        ("hover", "Kestrels can stay in one place in the air while they look for mice."),
+        ("pay", "Invoices can be settled by bank transfer or credit card within 30 days."),
+        ("pasta", "Cuocere la pasta in abbondante acqua salata per nove minuti."),
+        ("train", "Der Zug nach Berlin fährt um acht Uhr von Gleis drei ab."),
+        ("backup", "The database is copied every night, and copies are kept for a week."),
+        ("cat", "猫がソファで寝ています。"),
+    ];
+    add(&rt, &texts.map(|(id, t)| json!({ "id": id, "title": t }))).await;
+    settle(&rt).await;
+    let i = info(&rt).await.meaning.unwrap();
+    assert_eq!((i.waiting, i.failed), (0, 0), "{:?}", rt.dead_letters());
+    // the same order as comparing exact vectors, made with the whole model at once
+    let whole = std::env::var_os("GHEPPIO_MODEL").map(|p| gheppio_embed::Model::new(std::fs::read(p).unwrap()).unwrap());
+    for (query, best) in [
+        ("birds that hover without moving", Some("hover")),
+        ("how long do I boil spaghetti", Some("pasta")),
+        ("when does the train leave", Some("train")),
+        ("Come posso pagare una fattura?", None), // prefers the Italian text
+        ("what happens if we lose our data", None),
+        ("a sleeping animal at home", None),
+    ] {
+        let start = std::time::Instant::now();
+        let hits = matching(&rt, "meaning", query, json!({})).await;
+        println!("{query}: {:?} in {:?}", hits.iter().map(|h| (h.id.as_str(), h.score)).take(3).collect::<Vec<_>>(), start.elapsed());
+        assert!(best.is_none_or(|b| hits[0].id == b), "{query}");
+        if let Some(whole) = &whole {
+            use gheppio_embed::{Kind, Rows};
+            let vector = |t: &str, kind| whole.embed(&whole.tokens(t, kind), &Rows::new()).unwrap();
+            let q = vector(query, Kind::Query);
+            for h in &hits {
+                let text = texts.iter().find(|t| t.0 == h.id).unwrap().1;
+                let exact: f32 = q.iter().zip(vector(text, Kind::Passage)).map(|(a, b)| a * b).sum();
+                assert!((exact - h.score).abs() < 0.002, "{query}: {} has {}, exactly {exact}", h.id, h.score);
+            }
+        }
+    }
+    MODEL_FILE.set(None);
+}
+
+fn embed(rt: &LocalRuntime, share: u8, chain: Ulid) -> impl Future<Output = Result<()>> + '_ {
+    crate::meaning::run(rt.ctx(), EmbedTexts { index: "notes".into(), share, chain })
+}
+
+/// A merge while vectors are made moves the texts to another segment. The work isn't wasted.
+#[tokio::test]
+async fn vectors_find_texts_that_a_merge_moved() {
+    let rt = runtime_with_meaning();
+    create_with_meaning(&rt).await;
+    CRASH.set(Some(Crash::At("merge: segment built")));
+    for b in 0..4 {
+        add(&rt, &(0..4).map(|i| json!({ "id": format!("d{b}{i}"), "title": format!("w{b}{i}") })).collect::<Vec<_>>()).await;
+        index(&rt).await;
+    }
+    CRASH.take();
+    interrupt(embed(&rt, 0, rt.ctx().ulid()), "embed: vectors made", async { crate::upkeep::merge(rt.ctx(), "notes").await.unwrap() }).await.unwrap();
+    let made = EMBEDDED.get();
+    let i = info(&rt).await;
+    assert!(made > 0);
+    assert_eq!((i.segments, i.meaning.unwrap().waiting as usize), (1, 16 - made));
+    settle(&rt).await;
+    assert_eq!((EMBEDDED.get(), info(&rt).await.meaning.unwrap().waiting), (16, 0));
+}
+
+/// A message that finds its share taken does nothing, so the one that has it must look once more.
+#[tokio::test]
+async fn texts_that_arrive_at_the_last_moment_are_seen() {
+    for share in 0..4 {
+        let rt = runtime_with_meaning();
+        create_with_meaning(&rt).await;
+        rt.drain().await.unwrap();
+        let chain = rt.ctx().ulid();
+        let now = rt.now();
+        let hold = Embedding { holder: chain, until: now + 5.minutes(), first: "".into(), tries: 0, began: now };
+        rt.ctx().table::<Record>().put(&Record::embedding("notes", now, share, hold)).await.unwrap();
+        interrupt(embed(&rt, share, chain), "embed: started", async {
+            add(&rt, &(0..20).map(|i| json!({ "id": format!("d{i}"), "title": format!("w{i}") })).collect::<Vec<_>>()).await;
+            rt.drain().await.unwrap();
+            assert!(info(&rt).await.meaning.unwrap().waiting > 0);
+        })
+        .await
+        .unwrap();
+        rt.drain().await.unwrap();
+        assert_eq!(info(&rt).await.meaning.unwrap().waiting, 0, "share {share}");
+    }
 }

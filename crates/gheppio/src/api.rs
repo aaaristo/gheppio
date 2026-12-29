@@ -5,14 +5,35 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rondine::prelude::*;
 
-use crate::engine::{FieldType, Hit, IndexSchema, SearchRequest};
-use crate::model::{lost_race, manifest, Batch, Changes, Data, Manifest, Record, COUNTER, FORMAT};
-use crate::{indexing, searching};
+use crate::engine::{FieldType, Hit, IndexSchema, Match, Meaning, SearchRequest};
+use crate::model::{format, lost_race, manifest, Batch, Changes, Data, Manifest, Record, COUNTER};
+use crate::{embedder, indexing, searching};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewIndex {
     pub fields: BTreeMap<String, FieldType>,
+    /// Also find documents by meaning.
+    #[serde(default)]
+    pub meaning: Option<NewMeaning>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewMeaning {
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MeaningInfo {
+    pub fields: Vec<String>,
+    pub model: String,
+    /// Documents that will be found by meaning later.
+    pub waiting: u64,
+    /// Documents of which the model read only the beginning.
+    pub cut: u64,
+    /// Documents on which the model failed. They can only be found by words.
+    pub failed: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -27,6 +48,8 @@ pub struct IndexInfo {
     pub bytes: u64,
     /// Batches that could not be indexed.
     pub set_aside: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meaning: Option<MeaningInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -38,6 +61,9 @@ pub struct Accepted {
 pub struct SearchResponse {
     /// The version that was searched: the last batch it includes.
     pub sequence: u64,
+    /// For a search by meaning: documents it can't find, because they have no vector yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_vector: Option<u64>,
     pub hits: Vec<Hit>,
 }
 
@@ -48,9 +74,10 @@ pub async fn create_index(ctx: Ctx, Path(index): Path<String>, Json(req): Json<N
     if index.is_empty() || index.len() > 64 || !index.chars().all(ok) {
         return Err(ApiError::bad_request("an index name has 1 to 64 lowercase letters, digits, - and _"));
     }
-    let schema = IndexSchema { fields: req.fields, text_rules: crate::engine::TEXT_RULES };
+    let meaning = req.meaning.map(|n| Meaning { fields: n.fields, model: embedder::file().name.into() });
+    let schema = IndexSchema { fields: req.fields, text_rules: crate::engine::TEXT_RULES, meaning };
     schema.check()?;
-    let new = Manifest { format: FORMAT, schema: schema.clone(), segments: vec![], applied: 0, set_aside: vec![], removed: None };
+    let new = Manifest { format: format(&schema), schema: schema.clone(), segments: vec![], applied: 0, set_aside: vec![], removed: None };
     let now = ctx.now();
     let created = ctx
         .table::<Record>()
@@ -67,6 +94,10 @@ pub async fn create_index(ctx: Ctx, Path(index): Path<String>, Json(req): Json<N
             return Err(ApiError::conflict(format!("index `{index}` exists with other fields")));
         }
     }
+    if schema.meaning.is_some() {
+        // also when repeated, in case the first request stopped before this
+        embedder::request(&ctx).await?;
+    }
     info(&ctx, index).await.map(Json)
 }
 
@@ -79,8 +110,17 @@ async fn info(ctx: &Ctx, index: String) -> ApiResult<IndexInfo> {
     let (_, m) = manifest(ctx, &index).await?;
     let counter = ctx.table::<Record>().get(&Record::item(&index, COUNTER)).await?.or_not_found()?;
     let Data::Counter(accepted) = counter.data else { return Err(ApiError::internal("the counter is damaged")) };
+    let parts = || m.segments.iter().flat_map(|s| &s.vectors);
+    let meaning = m.schema.meaning.as_ref().map(|n| MeaningInfo {
+        fields: n.fields.clone(),
+        model: n.model.clone(),
+        waiting: waiting(&m),
+        cut: parts().map(|p| p.cut as u64).sum(),
+        failed: parts().map(|p| p.failed as u64).sum(),
+    });
     Ok(IndexInfo {
         index,
+        meaning,
         fields: m.schema.fields,
         accepted,
         applied: m.applied,
@@ -89,6 +129,10 @@ async fn info(ctx: &Ctx, index: String) -> ApiResult<IndexInfo> {
         bytes: m.segments.iter().map(|s| s.size).sum(),
         set_aside: m.set_aside.iter().map(|b: &Batch| b.sequence).collect(),
     })
+}
+
+fn waiting(m: &Manifest) -> u64 {
+    m.segments.iter().filter_map(|s| s.texts.as_ref()).map(|t| t.waiting as u64).sum()
 }
 
 /// Most documents to add and delete in one request. Indexing looks each of them up in every segment.
@@ -130,5 +174,6 @@ pub async fn add_documents(ctx: Ctx, Path(index): Path<String>, headers: HeaderM
 pub async fn search(ctx: Ctx, Path(index): Path<String>, Json(req): Json<SearchRequest>) -> ApiResult<Json<SearchResponse>> {
     let m = searching::version(&ctx, &index, req.at_least).await?;
     let hits = searching::search(&ctx, &index, &m, &req).await?;
-    Ok(Json(SearchResponse { sequence: m.applied, hits }))
+    let without_vector = (req.by != Match::Words).then(|| waiting(&m));
+    Ok(Json(SearchResponse { sequence: m.applied, without_vector, hits }))
 }

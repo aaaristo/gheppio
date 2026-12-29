@@ -29,7 +29,7 @@ jobs:
       - run: cargo test --workspace --all-features --locked --no-fail-fast
 
   package:
-    name: crate can be published
+    name: crates can be published
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -37,7 +37,7 @@ jobs:
         with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo publish -p gheppio --dry-run --locked
+      - run: cargo publish -p gheppio-embed -p gheppio --dry-run --locked
 
   msrv:
     name: minimum Rust version

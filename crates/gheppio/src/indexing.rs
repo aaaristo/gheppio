@@ -1,6 +1,6 @@
 //! Accepting batches and turning them into segments (DESIGN.md, section 5).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use rondine::prelude::*;
@@ -10,7 +10,7 @@ use crate::engine::{self, Deleted, Document, Found, IndexSchema, PackDirectory};
 use crate::model::*;
 use crate::searching::fetch_all;
 use crate::versions::{combine, Edit, Removed};
-use crate::{step, upkeep};
+use crate::{embedder, meaning, step, upkeep};
 
 /// Most bytes of waiting batches that go into one segment (to measure). A single larger batch is
 /// taken alone.
@@ -90,7 +90,7 @@ pub async fn record_changed(ctx: Ctx, change: Change<Record>) -> Result<()> {
 pub async fn requeue_waiting(ctx: Ctx, _tick: Tick) -> Result<()> {
     let old = ctx.now() - 2.minutes();
     let mut waiting = ctx.table::<Record>().query(Record::by_kind(&"batch".to_string())).sort_key(SortKey::lt(&old)).stream();
-    let mut indexes = std::collections::BTreeSet::new();
+    let mut indexes = BTreeSet::new();
     while let Some(r) = waiting.try_next().await? {
         if indexes.insert(r.index.clone()) {
             ctx.send(IndexBatches { index: r.index.clone() }).await?;
@@ -154,6 +154,7 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
     }
     let last = run.last().map_or(first.sequence, |b| b.sequence);
 
+    let mut shares = BTreeSet::new();
     let counts = trial.is_none_or(|t| ctx.now() - TRY_SPACING >= t.began);
     if tries >= MAX_TRIES && counts {
         // Its documents stay in the bucket, and the API reports it.
@@ -171,6 +172,7 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
         }
         step("index: try noted").await?;
 
+        let memory = embedder::building();
         let mut changes = combine(parse(&files?)?);
         let older = find_older(ctx, index, &m, &changes).await?;
         let mut removed = removed(ctx, index, &m).await?;
@@ -185,6 +187,12 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
         let built = if documents.is_empty() { None } else { Some(engine::build(&m.schema, &documents)?) };
         step("index: segment built").await?;
 
+        let mut replaced = BTreeMap::new();
+        if m.schema.meaning.is_some() {
+            for o in &older {
+                replaced.extend(o.documents.iter().map(|(id, f)| (id.clone(), (m.segments[o.segment].clone(), f.doc))));
+            }
+        }
         delete(ctx, index, &mut m, older, &changes).await?;
         removed.update(&changes, ctx.now());
         if removed != before {
@@ -197,8 +205,13 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
         }
         step("index: deletes uploaded").await?;
         if let Some(segment) = built {
-            m.segments.push(upkeep::upload(ctx, index, segment).await?);
+            let mut entry = upkeep::upload(ctx, index, segment).await?;
+            if let Some(meaning) = &m.schema.meaning {
+                shares = meaning::attach_new(ctx, index, meaning, &documents, &replaced, &mut entry).await?;
+            }
+            m.segments.push(entry);
         }
+        drop(memory);
         m.applied = last;
         step("index: segment uploaded").await?;
     }
@@ -214,6 +227,7 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
     if upkeep::choose(&m).is_some() {
         ctx.send(MergeSegments { index: index.into() }).await?;
     }
+    meaning::queue(ctx, index, shares).await?;
     clean_up(ctx, index, &m, &run).await?;
     Ok(true)
 }

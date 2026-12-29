@@ -1,7 +1,7 @@
 # gheppio-embed
 
 Turns text into vectors for [Gheppio](https://github.com/aaaristo/gheppio): about 100 languages, 384
-numbers per vector, the same bits on every cloud. Not published yet, vector search comes first.
+numbers per vector, the same bits on every cloud.
 
 `scripts/embedding-model.py` in the repository makes the model file from
 [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) (MIT license, by Liang Wang and

@@ -7,8 +7,6 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 readme = "README.md"
-# until Gheppio can search by meaning
-publish = false
 
 [dependencies]
 unicode-segmentation.workspace = true

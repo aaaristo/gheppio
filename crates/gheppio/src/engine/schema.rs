@@ -24,6 +24,17 @@ pub struct IndexSchema {
     /// Version of the text rules, set when the index is created.
     #[serde(default = "current_rules")]
     pub text_rules: u32,
+    /// Set if documents can be found by meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meaning: Option<Meaning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Meaning {
+    /// Text fields whose texts the model reads, in this order.
+    pub fields: Vec<String>,
+    /// Vectors of different models can't be compared, so an index keeps its model.
+    pub model: String,
 }
 
 fn current_rules() -> u32 {
@@ -77,6 +88,19 @@ impl IndexSchema {
         }
         if self.text_rules != text::TEXT_RULES {
             return bad(format!("text_rules must be {}", text::TEXT_RULES));
+        }
+        if let Some(m) = &self.meaning {
+            if m.fields.is_empty() {
+                return bad("`meaning` needs at least one field".into());
+            }
+            for (i, name) in m.fields.iter().enumerate() {
+                if !matches!(self.fields.get(name), Some(FieldType::Text { .. })) {
+                    return bad(format!("`meaning`: `{name}` is not a text field of this index"));
+                }
+                if m.fields[..i].contains(name) {
+                    return bad(format!("`meaning` has the field `{name}` twice"));
+                }
+            }
         }
         for (name, t) in &self.fields {
             let ok = |c: char| c.is_ascii_alphanumeric() || c == '_';

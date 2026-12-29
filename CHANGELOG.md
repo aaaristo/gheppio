@@ -8,7 +8,19 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- search by meaning, and indexes above 375 MB ([#7](https://github.com/aaaristo/gheppio/pull/7))
+- search by meaning, next to search by words, with a text model that runs inside Gheppio ([#7](https://github.com/aaaristo/gheppio/pull/7))
+- a search by words can have 20 words instead of 10
+
+### Fixed
+
+- searches no longer fail in indexes above about 375 MB ([#7](https://github.com/aaaristo/gheppio/pull/7))
+- replacing documents writes far fewer files
+
+### Changed
+
+- **the index format is new: create existing indexes again and send their documents again**
+
+Search by meaning and the fix for large indexes were tested locally, not on a cloud yet.
 
 ### Other
 

@@ -1,9 +1,14 @@
 # Gheppio
 
 Full-text search that runs in your own AWS, Azure, Google Cloud or Cloudflare account, or on your
-laptop, and costs nothing in compute while idle. Built on
-[Rondine](https://github.com/aaaristo/rondine). *Gheppio* is Italian for kestrel, the bird that
-hovers in place while it searches the ground below. Say "GEP-pyo", with a hard G.
+laptop, and costs nothing in compute while idle.
+
+**Built on [Rondine](https://github.com/aaaristo/rondine) and
+[Tantivy](https://github.com/quickwit-oss/tantivy).** Rondine runs the same code on every cloud. Tantivy, a
+search library in Rust inspired by Apache Lucene, builds and searches the index.
+
+*Gheppio* is Italian for kestrel, the bird that hovers in place while it searches the ground below. Say
+"GEP-pyo", with a hard G.
 
 **Status: early.** It works locally: create an index, add, replace and delete documents, and search
 them. It hasn't been tested on a real cloud yet.

@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.2](https://github.com/aaaristo/gheppio/compare/v0.0.1...v0.0.2) - 2026-12-29
+
+### Added
+
+- search by meaning, next to search by words, with a text model that runs inside Gheppio ([#7](https://github.com/aaaristo/gheppio/pull/7))
+- a search by words can have 20 words instead of 10
+
+### Fixed
+
+- searches no longer fail in indexes above about 375 MB ([#7](https://github.com/aaaristo/gheppio/pull/7))
+- replacing documents writes far fewer files
+
+### Changed
+
+- **the index format is new: create existing indexes again and send their documents again**
+
+Search by meaning and the fix for large indexes were tested locally, not on a cloud yet.
+
+### Other
+
+- say that Gheppio is built on Rondine and Tantivy ([#6](https://github.com/aaaristo/gheppio/pull/6))
+
 ## [0.0.1](https://github.com/aaaristo/gheppio/releases/tag/v0.0.1) - 2026-12-29
 
 First release. Tested locally only, not on a real cloud.

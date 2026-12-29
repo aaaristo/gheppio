@@ -155,7 +155,7 @@ mod tests {
                     }
                     rounds += 1;
                 };
-                assert!(rounds <= 4, "{query}: {rounds} rounds");
+                assert!(rounds <= 5, "{query}: {rounds} rounds");
 
                 let plan = query::Plan::new(&compiled, query, &filter).unwrap();
                 let mut words = query::Expansions::new();

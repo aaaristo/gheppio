@@ -155,7 +155,6 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
     let last = run.last().map_or(first.sequence, |b| b.sequence);
 
     let counts = trial.is_none_or(|t| ctx.now() - TRY_SPACING >= t.began);
-    let mut retired = vec![];
     if tries >= MAX_TRIES && counts {
         // Its documents stay in the bucket, and the API reports it.
         m.set_aside.push(first.clone());
@@ -186,10 +185,10 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
         let built = if documents.is_empty() { None } else { Some(engine::build(&m.schema, &documents)?) };
         step("index: segment built").await?;
 
-        retired = delete(ctx, index, &mut m, older, &changes).await?;
+        delete(ctx, index, &mut m, older, &changes).await?;
         removed.update(&changes, ctx.now());
         if removed != before {
-            retired.extend(m.removed.take().map(|old| removed_path(index, old)));
+            m.removed = None;
             if !removed.is_empty() {
                 let file = ctx.ulid();
                 ctx.bucket::<Files>().put(removed_path(index, file), serde_json::to_vec(&removed)?).await?;
@@ -204,7 +203,7 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
         step("index: segment uploaded").await?;
     }
 
-    if !commit(ctx, index, doc, m.clone(), retired).await? {
+    if !commit(ctx, index, doc, m.clone()).await? {
         // Someone else was faster. The uploaded files are not deleted here: after an unclear network
         // error, our own write may be the one that won. Clean-up (section 7) decides later. The
         // work itself succeeded, so it doesn't count against the batch.
@@ -276,23 +275,19 @@ async fn find_in(
     Ok((!found.is_empty()).then_some((deleted, found)))
 }
 
-/// Marks the older versions of changed documents as deleted, in new files that `m` then refers to.
-/// Returns the files it no longer refers to.
-async fn delete(ctx: &Ctx, index: &str, m: &mut Manifest, older: Vec<Older>, changes: &BTreeMap<String, Edit>) -> Result<Vec<String>> {
-    let uploads = older.into_iter().filter_map(|mut o| {
+/// Marks the older versions of changed documents as deleted, in a new file that `m` then refers to.
+async fn delete(ctx: &Ctx, index: &str, m: &mut Manifest, mut older: Vec<Older>, changes: &BTreeMap<String, Edit>) -> Result<()> {
+    older.retain_mut(|o| {
         let before = o.deleted.count();
         o.documents.iter().filter(|(id, _)| changes.contains_key(id)).for_each(|(_, f)| o.deleted.insert(f.doc));
-        (o.deleted.count() > before)
-            .then_some(async move { upkeep::upload_deletes(ctx, index, &o.deleted).await.map(|d| (o.segment, d)) })
+        o.deleted.count() > before
     });
-    let uploaded = futures::future::try_join_all(uploads).await?;
-    let mut retired = vec![];
-    for (i, deletes) in uploaded {
-        let old = m.segments[i].deletes.replace(deletes);
-        retired.extend(old.map(|old| deletes_path(index, old.file)));
+    let deleted: Vec<_> = older.iter().map(|o| &o.deleted).collect();
+    for (o, deletes) in older.iter().zip(upkeep::upload_deletes(ctx, index, &deleted).await?) {
+        m.segments[o.segment].deletes = Some(deletes);
     }
-    retired.extend(upkeep::drop_empty(index, m));
-    Ok(retired)
+    upkeep::drop_empty(m);
+    Ok(())
 }
 
 async fn removed(ctx: &Ctx, index: &str, m: &Manifest) -> Result<Removed> {

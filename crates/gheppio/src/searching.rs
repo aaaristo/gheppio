@@ -27,7 +27,7 @@ pub async fn search(ctx: &Ctx, index: &str, m: &Manifest, request: &SearchReques
     let mut parts: Vec<Part> =
         m.segments.iter().map(|s| (segment_path(index, s.id), s.size - s.footer, s.size)).collect();
     for s in &m.segments {
-        parts.extend(s.deletes.iter().map(|d| (deletes_path(index, d.file), 0, Deleted::file_size(s.documents))));
+        parts.extend(s.deletes.iter().map(|d| (deletes_path(index, d.file), d.at, d.at + Deleted::file_size(s.documents))));
     }
     let mut footers = fetch_all(ctx, parts).await?;
     let mut deletes = footers.split_off(m.segments.len()).into_iter();

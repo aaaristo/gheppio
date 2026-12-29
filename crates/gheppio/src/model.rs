@@ -1,11 +1,13 @@
 //! What is stored in the table and the bucket (DESIGN.md, section 4).
 
+use std::collections::BTreeSet;
+
 use rondine::prelude::*;
 
 use crate::engine::{Document, IndexSchema};
 
 /// Version of the layout of the table, the bucket and the segment files.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 /// Everything about one index, in one partition so that changes to it can be atomic.
 #[derive(Debug, Clone, Serialize, Deserialize, Entity)]
@@ -69,7 +71,18 @@ pub struct SegmentEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Deletes {
     pub file: Ulid,
+    /// Where this segment's part of the file starts. One file can serve several segments.
+    pub at: u64,
     pub count: u32,
+}
+
+impl Manifest {
+    /// The files that this version of the index needs, except those of batches.
+    pub fn files(&self, index: &str) -> BTreeSet<String> {
+        let segments = self.segments.iter().map(|s| segment_path(index, s.id));
+        let deletes = self.segments.iter().filter_map(|s| s.deletes.as_ref()).map(|d| deletes_path(index, d.file));
+        segments.chain(deletes).chain(self.removed.map(|id| removed_path(index, id))).collect()
+    }
 }
 
 impl SegmentEntry {
@@ -232,7 +245,9 @@ pub async fn manifest(ctx: &Ctx, index: &str) -> Result<(Doc<Record>, Manifest)>
 
 /// Makes a new version of the index current, and notes the files it no longer lists. `false` if
 /// the manifest changed since it was read.
-pub async fn commit(ctx: &Ctx, index: &str, mut doc: Doc<Record>, m: Manifest, retired: Vec<String>) -> Result<bool> {
+pub async fn commit(ctx: &Ctx, index: &str, mut doc: Doc<Record>, m: Manifest) -> Result<bool> {
+    let Data::Manifest(before) = &doc.data else { return Err(Error::internal("the manifest record is damaged")) };
+    let retired: Vec<_> = before.files(index).difference(&m.files(index)).cloned().collect();
     doc.data = Data::Manifest(m);
     let table = ctx.table::<Record>();
     let mut batch = table.batch(Record::partition(&index.to_string())).replace(&doc);

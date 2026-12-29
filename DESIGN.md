@@ -34,8 +34,9 @@ collections, without running or paying for a search cluster.
 - Analytics and aggregations over large result sets
 - Search by meaning. It comes next (section 12)
 - One index shared by several clouds (section 11)
-- Very large indexes. The first target is 1 GB of index files per index. Today searches stop working at about
-  375 MB (section 14), and we recommend at most about 120 MB on Cloudflare, where cold searches are slow.
+- Very large indexes. The first target is 1 GB of index files per index. AWS was
+  measured up to 400 MB (section 14). On Cloudflare we recommend at most about 120 MB for now, because cold
+  searches of more are slow there.
 
 ## 2. Concepts
 
@@ -100,7 +101,7 @@ it can be atomic.
 | Table | `{index}` / `call#{id}` | Sequence number given to a call from another app, kept for an hour |
 | Bucket | `{index}/batches/{id}` | Documents waiting to be indexed |
 | Bucket | `{index}/segments/{id}` | One segment, never modified |
-| Bucket | `{index}/deletes/{id}` | Which documents of a segment are no longer valid |
+| Bucket | `{index}/deletes/{id}` | Which documents of one or more segments are no longer valid |
 | Bucket | `{index}/removed/{id}` | Deletes that had a version, for a day (section 5) |
 
 **The manifest is one document** because Rondine batches are limited to 25 operations and documents to
@@ -110,9 +111,10 @@ the size of its file and footer. At about 200 bytes per segment, it has room for
 more segments than a search should ever open.
 
 **One file per segment.** Tantivy writes several files per segment. We pack them into one, with a
-footer that says where each part is, plus the parts every search needs: the word
-dictionary and the start of each field's index. In step 0 this halved the rounds of a cold search. The
-manifest stores the footer's length, so one request fetches exactly the footer.
+footer that says where each part is, plus the parts every search needs to open it: the start of each field's
+index and word dictionary. The dictionaries themselves are read in blocks (Tantivy's `quickwit` feature), so the
+footer has about 8 KB for a segment of 10 MB. The file also stores the order of its `id`s, which decides
+between equal scores. The manifest stores the footer's length, so one request fetches exactly the footer.
 
 ## 5. Adding documents
 
@@ -151,7 +153,7 @@ already been answered with `202` by then, so the caller isn't told.
 1. Reads the manifest and the batches after `applied`, in order, up to a size limit.
 2. Finds the current versions of those `id`s in existing segments and drops outdated changes. When an
    `id` occurs twice, the newest change wins.
-3. Builds one segment from the rest and writes new `deletes` files for what it replaces.
+3. Builds one segment from the rest and writes one new `deletes` file for what it replaces.
 4. Uploads the files, then, in one table batch, notes the files that are no longer listed and replaces the manifest **only if it hasn't changed** since step 1.
 
 If two handlers work at once, one manifest replacement fails and that handler starts again. It leaves
@@ -170,9 +172,9 @@ indexed alone; after six it is set aside: indexing continues without it, its fil
 `GET /indexes/{index}` reports it. A bucket that can't be reached doesn't count as a try.
 
 **Cost of replacing documents.** Step 2 looks up every incoming `id` in every segment, so each run
-reads all footers, four segments at a time. That is slow for many small batches into a large index.
+reads parts of all `id` dictionaries, four segments at a time. That is slow for many small batches into a large index.
 Two improvements are planned: a small filter that rules out most segments without reading their
-footer, and a setting to skip this step for indexes that only ever add documents.
+dictionary, and a setting to skip this step for indexes that only ever add documents.
 
 **Write rate.** Every accepted batch updates the same `counter` document. Firestore's guidance has
 long been about one sustained write per second to a single document (check the current figure), so
@@ -516,13 +518,13 @@ Still to do: refusing changes when too many wait, and warning before an index ge
 | 100 MB, 63,000 documents | 250 to 640 ms | about 2 s |
 | 400 MB, 260,000 documents | refused | about 9 s, at most 18 s |
 
-No batch was set aside, and memory stayed at 112 MB or less. Two things must change:
+No batch was set aside, and memory stayed at 112 MB or less. It showed two problems, both fixed since then, but
+not yet measured again on AWS:
 
-- **The footers are too large**, 17% of the index, mostly word dictionaries. Every search and every indexing run reads
-  all of them, and at about 375 MB they alone exceed the 64 MB a search may read. Dictionaries must be read in
-  parts, or at least without the one for `id`, which searches rarely need.
-- **Too many `deletes` files:** 14,000 for 290 batches, because each batch wrote one per segment that it touched.
-  These writes were most of the cost.
+- **The footers were 17% of the index**, because they held complete word dictionaries. At about 375 MB they alone
+  exceeded the 64 MB a search may read. Now dictionaries are read in blocks: a search reads about 0.3 to 0.6 MB
+  of a 10 MB segment instead of 2 MB or more, for one more round.
+- **14,000 `deletes` files for 290 batches**, one per batch and segment, were most of the cost. Now a batch writes one.
 
 **Step 5:** Tantivy and the model fit together in Cloudflare's local runtime (2026-12-29, section 12).
 

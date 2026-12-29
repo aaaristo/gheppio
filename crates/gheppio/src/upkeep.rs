@@ -6,6 +6,7 @@ use rondine::prelude::*;
 
 use crate::engine::{self, deleted_since, Deleted};
 use crate::model::*;
+use crate::searching::fetch_all;
 use crate::step;
 
 /// Largest segment that merging makes, and most bytes it reads (to measure).
@@ -83,15 +84,14 @@ pub(crate) async fn merge(ctx: &Ctx, index: &str) -> Result<()> {
             for (s, then) in current.iter().zip(&then) {
                 both.push((then.clone(), deleted(ctx, index, s).await?));
             }
-            entry.deletes = Some(upload_deletes(ctx, index, &deleted_since(&both)).await?);
+            entry.deletes = upload_deletes(ctx, index, &[&deleted_since(&both)]).await?.pop();
             step("merge: deletes uploaded").await?;
         }
-        let mut retired: Vec<_> = current.iter().flat_map(|s| files(index, s)).collect();
         m.segments.retain(|s| !chosen.contains(&s.id));
         m.segments.push(entry);
-        retired.extend(drop_empty(index, &mut m));
+        drop_empty(&mut m);
         let more = choose(&m).is_some();
-        if commit(ctx, index, doc, m, retired).await? {
+        if commit(ctx, index, doc, m).await? {
             step("merge: manifest replaced").await?;
             if more {
                 ctx.send(MergeSegments { index: index.into() }).await?;
@@ -102,23 +102,18 @@ pub(crate) async fn merge(ctx: &Ctx, index: &str) -> Result<()> {
     Err(Error::unavailable("the index changed too often to finish a merge"))
 }
 
-fn files(index: &str, s: &SegmentEntry) -> Vec<String> {
-    let deletes = s.deletes.iter().map(|d| deletes_path(index, d.file));
-    std::iter::once(segment_path(index, s.id)).chain(deletes).collect()
-}
-
-/// Unlists segments without valid documents and returns their files.
-pub(crate) fn drop_empty(index: &str, m: &mut Manifest) -> Vec<String> {
-    let all = std::mem::take(&mut m.segments).into_iter();
-    let (empty, rest): (Vec<_>, Vec<_>) = all.partition(|s| s.deleted() == s.documents);
-    m.segments = rest;
-    empty.iter().flat_map(|s| files(index, s)).collect()
+/// Unlists segments without valid documents.
+pub(crate) fn drop_empty(m: &mut Manifest) {
+    m.segments.retain(|s| s.deleted() < s.documents);
 }
 
 pub(crate) async fn deleted(ctx: &Ctx, index: &str, s: &SegmentEntry) -> Result<Deleted> {
     match &s.deletes {
         None => Ok(Deleted::none(s.documents)),
-        Some(d) => Deleted::from_bytes(s.documents, &ctx.bucket::<Files>().get(deletes_path(index, d.file)).await?.bytes),
+        Some(d) => {
+            let part = (deletes_path(index, d.file), d.at, d.at + Deleted::file_size(s.documents));
+            Deleted::from_bytes(s.documents, &fetch_all(ctx, vec![part]).await?[0])
+        }
     }
 }
 
@@ -130,10 +125,19 @@ pub(crate) async fn upload(ctx: &Ctx, index: &str, s: engine::Segment) -> Result
     Ok(entry)
 }
 
-pub(crate) async fn upload_deletes(ctx: &Ctx, index: &str, d: &Deleted) -> Result<Deletes> {
+/// Stores the deleted documents of several segments in one file.
+pub(crate) async fn upload_deletes(ctx: &Ctx, index: &str, segments: &[&Deleted]) -> Result<Vec<Deletes>> {
     let file = ctx.ulid();
-    ctx.bucket::<Files>().put(deletes_path(index, file), d.to_bytes()).await?;
-    Ok(Deletes { file, count: d.count() })
+    let mut bytes = vec![];
+    let mut out = vec![];
+    for d in segments {
+        out.push(Deletes { file, at: bytes.len() as u64, count: d.count() });
+        bytes.extend(d.to_bytes());
+    }
+    if !bytes.is_empty() {
+        ctx.bucket::<Files>().put(deletes_path(index, file), bytes).await?;
+    }
+    Ok(out)
 }
 
 /// Hourly, for every index.
@@ -190,8 +194,7 @@ pub(crate) async fn clean(ctx: &Ctx, index: &str) -> Result<()> {
     }
     let (_, after) = manifest(ctx, index).await?;
     for m in [before, after] {
-        used.extend(m.segments.iter().flat_map(|s| files(index, s)));
-        used.extend(m.removed.map(|id| removed_path(index, id)));
+        used.extend(m.files(index));
         used.extend(m.set_aside.iter().map(|b| batch_path(index, b.file)));
     }
 

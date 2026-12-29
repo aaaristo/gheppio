@@ -1,21 +1,29 @@
-//! Gheppio: full-text search that runs on any cloud, built on Rondine. See `DESIGN.md`.
+//! Gheppio: full-text search that runs on any cloud, built on [Rondine](https://github.com/aaaristo/rondine).
 //!
-//! - [`engine`] turns documents into segments and searches them. It does no input or output.
-//! - The other modules connect it to tables, buckets, queues and HTTP through Rondine. No code
-//!   here names or detects a cloud.
+//! This crate is a Rondine app, [`app`]; other apps use it over HTTP. How to deploy and call it is in the
+//! [README](https://github.com/aaaristo/gheppio#readme), how it works in
+//! [DESIGN.md](https://github.com/aaaristo/gheppio/blob/main/DESIGN.md).
 
-pub mod api;
-pub mod engine;
-pub mod indexing;
-pub mod model;
-pub mod searching;
-pub mod upkeep;
-pub mod versions;
+// - `engine` turns documents into segments and searches them. It does no input or output.
+// - The other modules connect it to tables, buckets, queues and HTTP through Rondine. No code
+//   here names or detects a cloud.
+
+mod api;
+mod engine;
+mod indexing;
+mod model;
+mod searching;
+mod upkeep;
+mod versions;
 #[cfg(test)]
 mod tests;
 
 use rondine::prelude::*;
 
+/// The app, for a deploy crate.
+///
+/// It doesn't check who is calling. Always deploy it with `Env::new().private()`, so that the cloud only
+/// lets in your other apps.
 pub fn app() -> App {
     App::new("gheppio")
         .endpoints(endpoints![api::create_index, api::get_index, api::add_documents, api::search])

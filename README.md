@@ -33,7 +33,7 @@ let found: serde_json::Value =
 
 ## Deploying
 
-Not tried on a real account yet. You need Docker and Rondine's command
+Not tried on a real account yet. In a clone of this repository, you need Docker and Rondine's command
 (`cargo install rondine-cli --locked`). Your account stays out of the source:
 
 ```sh
@@ -45,12 +45,21 @@ rondine up aws        # asks, then creates it
 An app that calls Gheppio runs in the same account and region, and says where to find it in its own
 deploy crate: `Env::new().callee("gheppio", callee("aws", "aws"))`.
 
+To deploy it from your own project instead, add a small app crate next to your deploy crate, because
+Rondine deploys apps of the project it runs in. It depends on `gheppio` and `rondine`, and its `lib.rs` is one line:
+
+```rust
+pub use gheppio::app;
+```
+
+Pass its `app()` to `rondine_deploy::run`, and use `Env::new().private()` for every cloud.
+
 ## Development
 
-Run the tests with `cargo test`. [`DESIGN.md`](DESIGN.md) explains how it works and what comes next.
+Run the tests with `cargo test`. [`DESIGN.md`](https://github.com/aaaristo/gheppio/blob/main/DESIGN.md) explains how it works and what comes next.
 
 ## License
 
-Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at
+Licensed under either the [Apache License 2.0](https://github.com/aaaristo/gheppio/blob/main/LICENSE-APACHE) or the [MIT license](https://github.com/aaaristo/gheppio/blob/main/LICENSE-MIT), at
 your option. Unless you state otherwise, any contribution you submit is licensed the same way, without
 additional terms.

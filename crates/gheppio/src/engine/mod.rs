@@ -11,7 +11,7 @@ mod text;
 
 pub use deleted::{deleted_since, Deleted};
 pub use document::Document;
-pub use pack::{PackDirectory, BLOCK};
+pub use pack::PackDirectory;
 pub use schema::{FieldType, IndexSchema};
 pub use search::{find, Found, Hit, Search, SearchRequest};
 pub use text::TEXT_RULES;

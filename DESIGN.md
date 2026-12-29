@@ -5,8 +5,8 @@ documents, searching, merging and clean-up, tested locally. The sizes marked "to
 
 ## 1. Summary
 
-Gheppio is a full-text search service. Applications send it JSON documents over HTTP and search
-them by words, phrases and filters. The index lives in object storage as read-only files, and
+Gheppio is a full-text search service for other Rondine apps. They send it JSON documents over HTTP
+and search them by words, phrases and filters. The index lives in object storage as read-only files, and
 functions read only the parts each search needs. Nothing runs between requests.
 
 It is a [Rondine](https://github.com/aaaristo/rondine) app, so the same code runs on AWS, Azure,
@@ -29,6 +29,7 @@ collections, without running or paying for a search cluster.
 
 ### Not in the first version
 
+- Access from browsers, or from anything else that isn't a Rondine app (section 9)
 - Search-as-you-type speed. Object storage is too slow for a guaranteed few milliseconds.
 - Analytics and aggregations over large result sets
 - Vector search (section 12)
@@ -111,7 +112,7 @@ manifest stores the footer's length, so one request fetches exactly the footer.
 
 **Accepting (in the request):**
 
-1. Check the API key, the schema and the sizes.
+1. Check the schema and the sizes.
 2. Write the documents to a batch file in the bucket.
 3. In one table batch: increase `counter` and insert `batch#{sequence}`.
 4. Answer `202` with the sequence.
@@ -266,12 +267,13 @@ large for a Worker. They aren't in the first version.
 
 ## 9. Security
 
-- **Other Rondine apps need no key** where Gheppio is deployed as a private app: the cloud checks who is
-  calling. Rondine doesn't support private apps on Azure yet. API keys are for everyone else.
-- API keys are stored as hashes and allow `search`, `write` or `admin` on named indexes.
-- A search key can carry a **fixed filter**, such as `owner = ada`, that the caller can't remove. This
-  is how one index can serve several customers.
-- Indexes that must be strictly separated should be separate indexes, not one index with filters.
+- **Gheppio is always a private app** (`Env::new().private()`). The cloud lets in only the apps that
+  have permission to call it, on every target, so there are no API keys. Gheppio itself checks nothing:
+  a deployment without `.private()` would be open to everyone.
+- **Every app that may call can do everything**, on every index, because Rondine doesn't say which app is
+  calling. Apps that must not see each other's data need a Gheppio deployment each.
+- **The calling app decides what its users may see.** It adds the filter, such as `owner = ada`, and
+  never passes on a search request from a browser unchanged.
 - Queries and documents are never logged. They can contain personal data.
 - Deleted text stays in old files until a merge and clean-up. An admin action forces both, for
   deletion requests with a legal deadline.
@@ -322,8 +324,8 @@ natural first user.
 | **0. Experiment** | Tantivy segments built, merged and searched by partial reads from a bucket | Works locally **and** in a plain Cloudflare Worker within 128 MB |
 | 1. Core | Add documents, index, search, locally | Comparison and crash tests pass |
 | 2. Updates | Replace, delete, merge, clean up | Race tests pass |
-| 3. Service | API keys, fixed filters, limits | Usable by an app over HTTP |
-| 4. Clouds | AWS first, then Cloudflare, Azure and Google Cloud | Same results on each, costs measured |
+| 3. Service | Version numbers for documents, limits | Another app can use it with `.send_later()`, in any order |
+| 4. Clouds | A deploy crate that is always private. AWS first, then Cloudflare, Azure and Google Cloud | Same results on each, costs measured |
 
 **Step 0 checks**, in a plain Worker, with an unpatched Tantivy first:
 
@@ -369,7 +371,7 @@ replacing documents in large indexes, on each cloud.
 ## 16. Open questions
 
 1. Is Gheppio only a service, or also a library that a Rondine app can include and call directly?
-   Calls between apps (after Rondine 0.0.3) make the service easy to use from other apps, so a library
+   Calls between apps make the service easy to use from other apps, so a library
    is less needed.
 2. What is the first real use: Stormo's memory, documentation search, or something else?
 3. Which languages matter first?

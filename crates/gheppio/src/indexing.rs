@@ -51,7 +51,10 @@ pub async fn accept(ctx: &Ctx, index: &str, changes: &Changes, call: Option<&str
             write = write.insert(&Record::call(index, ctx.now(), id, sequence));
         }
         match write.commit().await {
-            Ok(_) => return Ok(sequence),
+            Ok(_) => {
+                step("accept: batch noted").await?;
+                return Ok(sequence);
+            }
             Err(e) if lost_race(&e) => {
                 // perhaps to the same call, or to our own write after an unclear network error
                 if let Some(sequence) = earlier(ctx, index, call).await? {

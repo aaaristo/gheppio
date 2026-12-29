@@ -530,10 +530,12 @@ name = "gheppio"
 version = "0.0.1"
 dependencies = [
  "futures",
+ "gheppio-embed",
  "rondine",
  "rondine-local",
  "serde",
  "serde_json",
+ "sha2",
  "tantivy",
  "tokio",
  "unicode-segmentation",
@@ -545,6 +547,14 @@ version = "0.0.1"
 dependencies = [
  "gheppio",
  "rondine-deploy",
+]
+
+[[package]]
+name = "gheppio-embed"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -1324,9 +1334,9 @@ dependencies = [
 
 [[package]]
 name = "rondine"
-version = "0.0.6"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1114a94acc8ae73ee431cb6e51d6962c7048e6755f2589df2f325d1babcbe4f1"
+checksum = "d50bcabc7f0d38f54f2f996b4a43951ff9b328b6a954aba19bfaad4e148e1dd6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1340,9 +1350,9 @@ dependencies = [
 
 [[package]]
 name = "rondine-deploy"
-version = "0.0.6"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9defa453bfb7c38c93ac93a76919c2db756b28d970644705cb3f2d7164881247"
+checksum = "9bfce7520f342d5e63007983832faae66494c32cd0fa1cf6c9cafa363565e330"
 dependencies = [
  "rondine",
  "serde",
@@ -1351,9 +1361,9 @@ dependencies = [
 
 [[package]]
 name = "rondine-fetch"
-version = "0.0.6"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef6299781e6c4f1eaac38c42ada1eb2b1b31f1c822c4ffbfbc3820a90266d0dd"
+checksum = "c9e3ff65cb2c0a6bc1bdcbb6c5785d273b253e8527ca0c212f924eeea2d73185"
 dependencies = [
  "reqwest",
  "rondine",
@@ -1361,9 +1371,9 @@ dependencies = [
 
 [[package]]
 name = "rondine-local"
-version = "0.0.6"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7b3e9c4bced5b2e357b08446e0fff98d254438fc4f4f0bd354ebeabaecf44d0"
+checksum = "15894c56cdb94bd0b395b5490ebd04c541a71db64aff08777443cc4a35015c53"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1386,9 +1396,9 @@ dependencies = [
 
 [[package]]
 name = "rondine-macros"
-version = "0.0.6"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d17261af0e290f6e3b62f3bd123d55ecbe6806721deb3e6f7727ce8d19c1c8c"
+checksum = "2e0d54943268797255d8cfdd295cf855b50a93e9731759188b952c139aadec50"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1654,6 +1664,8 @@ dependencies = [
  "fastdivide",
  "fnv",
  "frostem",
+ "futures-channel",
+ "futures-util",
  "htmlescape",
  "itertools",
  "levenshtein_automata",
@@ -1676,6 +1688,7 @@ dependencies = [
  "tantivy-common",
  "tantivy-fst",
  "tantivy-query-grammar",
+ "tantivy-sstable",
  "tantivy-stacker",
  "tantivy-tokenizer-api",
  "thiserror",

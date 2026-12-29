@@ -1,7 +1,7 @@
 # Gheppio
 
-Full-text search that runs in your own AWS, Azure, Google Cloud or Cloudflare account, or on your
-laptop, and costs nothing in compute while idle.
+Search by words and by meaning that runs in your own AWS, Azure, Google Cloud or Cloudflare account, or on your
+laptop, and costs next to nothing in compute while idle.
 
 **Built on [Rondine](https://github.com/aaaristo/rondine) and
 [Tantivy](https://github.com/quickwit-oss/tantivy).** Rondine runs the same code on every cloud. Tantivy, a
@@ -10,8 +10,12 @@ search library in Rust inspired by Apache Lucene, builds and searches the index.
 *Gheppio* is Italian for kestrel, the bird that hovers in place while it searches the ground below. Say
 "GEP-pyo", with a hard G.
 
-**Status: early.** It works locally: create an index, add, replace and delete documents, and search
-them. It hasn't been tested on a real cloud yet.
+**Status: early.** Create an index, add, replace and delete documents, and search them. It works locally and
+was tested on AWS, where searches took 55 to 640 ms in indexes of up to 100 MB. The other clouds haven't been
+tried yet.
+
+**Search by meaning** finds documents without a word in common with the query, in about 100 languages. The model
+runs inside Gheppio, so no other service sees your texts. It works locally and hasn't been tried on a cloud yet.
 
 **Private by design.** Gheppio serves your other Rondine apps, not browsers. It doesn't check who is
 calling: the cloud only lets in your apps, because `gheppio-deploy` makes every deployment private.
@@ -28,6 +32,18 @@ Give documents a `version` that grows with each change, such as `{ "id": "n1", "
 changes may arrive out of order: an older one is then ignored. Deletes can have one too:
 `"delete": [{ "id": "n0", "version": 8 }]`.
 
+To search by meaning, too, name the fields when you create the index, then choose per search. `both` combines
+the two results by rank:
+
+```http
+PUT  /indexes/notes            { "fields": { "title": { "type": "text" } }, "meaning": { "fields": ["title"] } }
+POST /indexes/notes/search     { "query": "birds that hover", "match": "both" }
+```
+
+New documents are found by words within seconds. Their meaning follows in the background, about 2 seconds of
+computing for a page of text. The model reads the first 350 words or so, so split longer texts into several
+documents with the same `parent`.
+
 From another Rondine app, declared with `App::new("notes").calls("gheppio")`:
 
 ```rust
@@ -38,7 +54,7 @@ let found: serde_json::Value =
 
 ## Deploying
 
-Not tried on a real account yet. In a clone of this repository, you need Docker and Rondine's command
+Tried on AWS only. In a clone of this repository, you need Docker and Rondine's command
 (`cargo install rondine-cli --locked`). Your account stays out of the source:
 
 ```sh

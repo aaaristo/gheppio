@@ -1,11 +1,16 @@
 //! What is stored in the table and the bucket (DESIGN.md, section 4).
 
+use std::collections::BTreeSet;
+
 use rondine::prelude::*;
 
 use crate::engine::{Document, IndexSchema};
 
-/// Version of the layout of the table, the bucket and the segment files.
-pub const FORMAT: u32 = 2;
+/// Version of the layout of the table, the bucket and the segment files. An index with `meaning` has a
+/// higher one, so that a Gheppio that would lose its vectors refuses it.
+pub fn format(schema: &IndexSchema) -> u32 {
+    if schema.meaning.is_some() { 4 } else { 3 }
+}
 
 /// Everything about one index, in one partition so that changes to it can be atomic.
 #[derive(Debug, Clone, Serialize, Deserialize, Entity)]
@@ -34,6 +39,7 @@ pub enum Data {
     Trial(Trial),
     /// Files that searches on an older version may still need, by path.
     Retired(Vec<String>),
+    Embedding(Embedding),
     /// The sequence number given to a call from another app, to recognise it when repeated.
     Call(u64),
 }
@@ -63,13 +69,53 @@ pub struct SegmentEntry {
     pub documents: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deletes: Option<Deletes>,
+    /// Texts that wait for a vector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texts: Option<Texts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vectors: Vec<VectorPart>,
+}
+
+/// A file with texts of one segment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Texts {
+    pub file: Ulid,
+    pub size: u64,
+    pub count: u32,
+    /// How many of them have no vector yet.
+    pub waiting: u32,
+}
+
+/// Part of a file with vectors. One file can serve several segments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorPart {
+    pub file: Ulid,
+    pub at: u64,
+    pub count: u32,
+    /// Of texts longer than the model can read.
+    pub cut: u32,
+    /// Not really there, because the model failed on the text.
+    pub failed: u32,
 }
 
 /// The documents of a segment that were deleted or replaced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Deletes {
     pub file: Ulid,
+    /// Where this segment's part of the file starts. One file can serve several segments.
+    pub at: u64,
     pub count: u32,
+}
+
+impl Manifest {
+    /// The files that this version of the index needs, except those of batches.
+    pub fn files(&self, index: &str) -> BTreeSet<String> {
+        let segments = self.segments.iter().map(|s| segment_path(index, s.id));
+        let deletes = self.segments.iter().filter_map(|s| s.deletes.as_ref()).map(|d| deletes_path(index, d.file));
+        let texts = self.segments.iter().filter_map(|s| s.texts.as_ref()).map(|t| texts_path(index, t.file));
+        let vectors = self.segments.iter().flat_map(|s| &s.vectors).map(|v| vectors_path(index, v.file));
+        segments.chain(deletes).chain(texts).chain(vectors).chain(self.removed.map(|id| removed_path(index, id))).collect()
+    }
 }
 
 impl SegmentEntry {
@@ -97,12 +143,26 @@ pub struct Trial {
     pub began: Timestamp,
 }
 
+/// Who is making vectors for one share of the texts, and how often it tried the same ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Embedding {
+    /// Which chain of messages. Others leave the work to it until then.
+    pub holder: Ulid,
+    pub until: Timestamp,
+    /// Hash of the first text it works on.
+    pub first: String,
+    pub tries: u32,
+    /// When the last of them began.
+    pub began: Timestamp,
+}
+
 pub const MANIFEST: &str = "manifest";
 pub const COUNTER: &str = "counter";
 pub const TRIAL: &str = "trial";
 pub const BATCH_PREFIX: &str = "batch#";
 pub const RETIRED_PREFIX: &str = "retired#";
 pub const CALL_PREFIX: &str = "call#";
+pub const EMBEDDING_PREFIX: &str = "embedding#";
 
 impl Record {
     pub fn new(index: &str, now: Timestamp, data: Data) -> Self {
@@ -111,6 +171,7 @@ impl Record {
             Data::Counter(_) => (COUNTER.into(), COUNTER),
             Data::Trial(_) => (TRIAL.into(), TRIAL),
             Data::Retired(_) => (RETIRED_PREFIX.into(), "retired"), // `retired` and `call` add the rest
+            Data::Embedding(_) => (EMBEDDING_PREFIX.into(), "embedding"), // `embedding` adds the rest
             Data::Call(_) => (CALL_PREFIX.into(), "call"),
             Data::Batch(b) => (format!("{BATCH_PREFIX}{:020}", b.sequence), "batch"),
         };
@@ -126,6 +187,12 @@ impl Record {
     pub fn call(index: &str, now: Timestamp, id: &str, sequence: u64) -> Self {
         let mut r = Record::new(index, now, Data::Call(sequence));
         r.item += id;
+        r
+    }
+
+    pub fn embedding(index: &str, now: Timestamp, share: u8, e: Embedding) -> Self {
+        let mut r = Record::new(index, now, Data::Embedding(e));
+        r.item += &share.to_string();
         r
     }
 
@@ -148,6 +215,14 @@ pub fn segment_path(index: &str, id: Ulid) -> String {
 
 pub fn deletes_path(index: &str, id: Ulid) -> String {
     format!("{index}/deletes/{id}")
+}
+
+pub fn texts_path(index: &str, id: Ulid) -> String {
+    format!("{index}/texts/{id}")
+}
+
+pub fn vectors_path(index: &str, id: Ulid) -> String {
+    format!("{index}/vectors/{id}")
 }
 
 pub fn removed_path(index: &str, id: Ulid) -> String {
@@ -216,6 +291,24 @@ pub struct IndexBatches {
     pub index: String,
 }
 
+/// Fetch one part of the text model.
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(queue = "fetch-model", max_attempts = 8)]
+pub struct FetchModel {
+    pub model: String,
+    pub part: usize,
+}
+
+/// Make vectors for one share of the texts that wait.
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(queue = "embed-texts", max_attempts = 12)]
+pub struct EmbedTexts {
+    pub index: String,
+    pub share: u8,
+    /// The same in all messages of a chain.
+    pub chain: Ulid,
+}
+
 /// Reads the manifest, with its version for a conditional replacement.
 pub async fn manifest(ctx: &Ctx, index: &str) -> Result<(Doc<Record>, Manifest)> {
     let doc = ctx
@@ -224,15 +317,17 @@ pub async fn manifest(ctx: &Ctx, index: &str) -> Result<(Doc<Record>, Manifest)>
         .await?
         .ok_or_else(|| Error::not_found(format!("index `{index}` not found")))?;
     let Data::Manifest(m) = doc.data.clone() else { return Err(Error::internal("the manifest record is damaged")) };
-    if m.format != FORMAT {
-        return Err(Error::internal(format!("index `{index}` has format {}, this version reads {FORMAT}", m.format)));
+    if m.format != format(&m.schema) {
+        return Err(Error::internal(format!("index `{index}` has format {}, this version reads {}", m.format, format(&m.schema))));
     }
     Ok((doc, m))
 }
 
 /// Makes a new version of the index current, and notes the files it no longer lists. `false` if
 /// the manifest changed since it was read.
-pub async fn commit(ctx: &Ctx, index: &str, mut doc: Doc<Record>, m: Manifest, retired: Vec<String>) -> Result<bool> {
+pub async fn commit(ctx: &Ctx, index: &str, mut doc: Doc<Record>, m: Manifest) -> Result<bool> {
+    let Data::Manifest(before) = &doc.data else { return Err(Error::internal("the manifest record is damaged")) };
+    let retired: Vec<_> = before.files(index).difference(&m.files(index)).cloned().collect();
     doc.data = Data::Manifest(m);
     let table = ctx.table::<Record>();
     let mut batch = table.batch(Record::partition(&index.to_string())).replace(&doc);

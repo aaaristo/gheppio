@@ -1,7 +1,7 @@
 //! One file per segment, and a directory that reads it through a block cache.
 //!
-//! Layout: the segment's files, then a footer: copies of the blocks that every search needs (the
-//! word dictionary and the start of each field's index), a JSON table of contents, and the
+//! Layout: the segment's files and the order of its `id`s, then a footer: copies of the parts that every search needs (what
+//! opening the segment and each field's word dictionary reads), a JSON table of contents, and the
 //! lengths of both as two little-endian `u32`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -22,26 +22,30 @@ use super::{internal, search};
 
 /// Unit of the cache. Smaller means less data per search, larger means fewer requests.
 /// Tests use tiny blocks, so that even small segments have parts to fetch.
-pub const BLOCK: usize = if cfg!(test) { 1024 } else { 64 * 1024 };
+pub const BLOCK: usize = if cfg!(test) { 1024 } else { 16 * 1024 };
 const META: &str = "meta.json";
+/// Our own file: the place of each document in `id` order, as `u32`s.
+const RANKS: &str = "ranks";
 
 #[derive(Serialize, Deserialize)]
 struct Contents {
     files: BTreeMap<PathBuf, Range<usize>>,
     /// Tantivy's own description of the segment.
     meta: String,
-    /// Numbers of the blocks copied into the footer.
-    blocks: BTreeSet<usize>,
+    /// The parts copied into the footer, in order.
+    hot: Vec<Range<usize>>,
 }
 
 #[derive(Default)]
 struct Cache {
     blocks: HashMap<usize, OwnedBytes>,
+    /// The parts from the footer, by where they start. They don't overlap.
+    hot: BTreeMap<usize, OwnedBytes>,
     /// The whole file, if it was loaded at once.
     whole: Option<OwnedBytes>,
     missing: BTreeSet<usize>,
-    /// When set, every block read is noted here.
-    trace: Option<BTreeSet<usize>>,
+    /// When set, every read is noted here.
+    trace: Option<Vec<Range<usize>>>,
 }
 
 /// Reads a segment file from the blocks in memory. Reading any other block fails and is noted,
@@ -56,6 +60,20 @@ pub struct PackDirectory {
 
 fn damaged(what: &str) -> Error {
     Error::internal(format!("damaged segment file: {what}"))
+}
+
+/// Sorts ranges and joins those that overlap or nearly touch.
+fn join(mut l: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    const GAP: usize = 64;
+    l.sort_by_key(|r| r.start);
+    let mut out: Vec<Range<usize>> = vec![];
+    for r in l {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end + GAP => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
 }
 
 fn block_range(b: usize, len: usize) -> Range<usize> {
@@ -77,33 +95,33 @@ pub(super) fn pack(index: Index, ram: RamDirectory) -> Result<(Vec<u8>, usize)> 
         files.insert(path, out.len()..out.len() + bytes.len());
         out.extend_from_slice(&bytes);
     }
-    let data_len = out.len();
     let meta = ram.atomic_read(Path::new(META)).map_err(|e| internal(e.into()))?;
     let meta = String::from_utf8(meta).map_err(|_| damaged("meta"))?;
 
     drop((index, ram));
 
-    let dir = PackDirectory::new(files.clone(), &meta, data_len);
+    let dir = PackDirectory::new(files.clone(), &meta, out.len());
     dir.supply(0, &out);
-    dir.cache().trace = Some(BTreeSet::new());
+    let ranks = search::ranks(&search::open(&dir).map_err(internal)?).map_err(internal)?;
+    files.insert(RANKS.into(), out.len()..out.len() + ranks.len() * 4);
+    out.extend(ranks.iter().flat_map(|r| r.to_le_bytes()));
+    let data_len = out.len();
+    dir.cache().trace = Some(vec![]);
     let searcher = search::open(&dir).map_err(internal)?;
     for r in searcher.segment_readers() {
         for (field, _) in searcher.schema().fields().filter(|(_, e)| e.is_indexed()) {
             r.inverted_index(field).map_err(internal)?;
         }
     }
-    for range in files.iter().filter(|(p, _)| p.extension().is_some_and(|e| e == "term")).map(|(_, r)| r) {
-        dir.read(range.clone()).map_err(|e| internal(e.into()))?;
-    }
-    let blocks = dir.cache().trace.take().unwrap_or_default();
+    let hot = join(dir.cache().trace.take().unwrap_or_default());
 
-    for b in &blocks {
-        out.extend_from_within(block_range(*b, data_len));
+    for r in &hot {
+        out.extend_from_within(r.clone());
     }
-    let blocks_len = out.len() - data_len;
-    let json = serde_json::to_vec(&Contents { files, meta, blocks })?;
+    let hot_len = out.len() - data_len;
+    let json = serde_json::to_vec(&Contents { files, meta, hot })?;
     out.extend_from_slice(&json);
-    out.extend_from_slice(&(blocks_len as u32).to_le_bytes());
+    out.extend_from_slice(&(hot_len as u32).to_le_bytes());
     out.extend_from_slice(&(json.len() as u32).to_le_bytes());
     let footer = out.len() - data_len;
     Ok((out, footer))
@@ -125,19 +143,18 @@ impl PackDirectory {
             let at = footer.len().checked_sub(from_end)?;
             Some(u32::from_le_bytes(footer[at..at + 4].try_into().ok()?) as usize)
         };
-        let (blocks_len, json_len) = number(8).zip(number(4)).ok_or_else(|| damaged("too short"))?;
-        if blocks_len + json_len + 8 != footer.len() || footer.len() > size {
+        let (hot_len, json_len) = number(8).zip(number(4)).ok_or_else(|| damaged("too short"))?;
+        if hot_len + json_len + 8 != footer.len() || footer.len() > size {
             return Err(damaged("lengths"));
         }
-        let c: Contents = serde_json::from_slice(&footer[blocks_len..blocks_len + json_len]).map_err(|_| damaged("contents"))?;
+        let c: Contents = serde_json::from_slice(&footer[hot_len..hot_len + json_len]).map_err(|_| damaged("contents"))?;
         let dir = Self::new(c.files, &c.meta, size - footer.len());
         let mut at = 0;
-        for b in c.blocks {
-            let r = block_range(b, dir.data_len);
-            if r.start >= r.end || at + r.len() > blocks_len {
-                return Err(damaged("blocks"));
+        for r in c.hot {
+            if r.start >= r.end || r.end > dir.data_len || at + r.len() > hot_len {
+                return Err(damaged("parts"));
             }
-            dir.supply(r.start, &footer[at..at + r.len()]);
+            dir.cache().hot.insert(r.start, OwnedBytes::new(footer[at..at + r.len()].to_vec()));
             at += r.len();
         }
         Ok(dir)
@@ -148,7 +165,7 @@ impl PackDirectory {
         let start = bytes.len().checked_sub(footer).ok_or_else(|| damaged("too short"))?;
         let dir = Self::from_footer(bytes.len(), &bytes[start..])?;
         let mut c = dir.cache();
-        c.blocks.clear();
+        c.hot.clear();
         c.whole = Some(OwnedBytes::new(bytes));
         drop(c);
         Ok(dir)
@@ -175,6 +192,12 @@ impl PackDirectory {
         out
     }
 
+    /// The place of each document in `id` order.
+    pub(super) fn ranks(&self) -> io::Result<Vec<u32>> {
+        let range = self.files.get(Path::new(RANKS)).cloned().ok_or(io::ErrorKind::NotFound)?;
+        Ok(self.read(range)?.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
+    }
+
     pub(super) fn has_missing(&self) -> bool {
         !self.cache().missing.is_empty()
     }
@@ -189,10 +212,13 @@ impl PackDirectory {
         let blocks = r.start / BLOCK..(r.end - 1) / BLOCK + 1;
         let mut c = self.cache();
         if let Some(t) = &mut c.trace {
-            t.extend(blocks.clone());
+            t.push(r.clone());
         }
         if let Some(whole) = &c.whole {
             return Ok(whole.slice(r));
+        }
+        if let Some((start, part)) = c.hot.range(..=r.start).next_back().filter(|(s, p)| r.end <= *s + p.len()) {
+            return Ok(part.slice(r.start - start..r.end - start));
         }
         let missing: Vec<_> = blocks.clone().filter(|b| !c.blocks.contains_key(b)).collect();
         if !missing.is_empty() {

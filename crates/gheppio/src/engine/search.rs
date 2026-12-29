@@ -29,9 +29,21 @@ pub struct SearchRequest {
     pub filter: BTreeMap<String, String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// How documents are found.
+    #[serde(default, rename = "match")]
+    pub by: Match,
     /// Wait until this batch is indexed.
     #[serde(default)]
     pub at_least: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Match {
+    #[default]
+    Words,
+    Meaning,
+    Both,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -112,7 +124,7 @@ impl Search {
             return Err(Error::invalid(format!("limit must be 1 to {MAX_LIMIT}")));
         }
         let compiled = schema.compile()?;
-        let plan = Plan::new(&compiled, &request.query, &request.filter)?;
+        let plan = Plan::new(&compiled, &request.query, &request.filter, request.by == Match::Meaning)?;
         let mut words: BTreeMap<Term, bool> = BTreeMap::new();
         plan.query(&Expansions::new()).query_terms(&mut |t, positions| *words.entry(t.clone()).or_default() |= positions);
         Ok(Search {
@@ -127,6 +139,49 @@ impl Search {
         })
     }
 
+    /// What the text model should read of the query.
+    pub fn meaning(&self) -> &str {
+        &self.plan.meaning
+    }
+
+    /// For a search by meaning: per segment, the documents that are deleted or that the filter and
+    /// excluded words leave out. `None` as in `run`.
+    pub fn hidden(&mut self) -> Result<Option<Vec<Deleted>>> {
+        if self.plan.matches_all() {
+            return Ok(Some(self.segments.iter().map(|s| s.deleted.clone()).collect()));
+        }
+        let mut complete = true;
+        for i in 0..self.segments.len() {
+            complete &= self.count(i)?;
+        }
+        if !complete {
+            return Ok(None);
+        }
+        let query = self.plan.query(&self.expansions);
+        let mut out = vec![];
+        for s in &self.segments {
+            match s.wait(others(s, &*query)).transpose() {
+                Some(l) => out.push(l?),
+                None => complete = false,
+            }
+        }
+        Ok(complete.then_some(out))
+    }
+
+    /// The place of each document of a segment in `id` order. `None` as in `run`.
+    pub fn ranks(&self, segment: usize) -> Result<Option<Vec<u32>>> {
+        let s = &self.segments[segment];
+        s.wait(s.dir.ranks().map_err(Into::into))
+    }
+
+    /// For a search by meaning: sets the best documents of each segment, best first. `run` then only
+    /// chooses among them.
+    pub fn choose(&mut self, best: Vec<Vec<(f32, u32)>>) {
+        for (s, best) in self.segments.iter_mut().zip(best) {
+            s.top = Some(best);
+        }
+    }
+
     /// Adds a segment. All of them must be there before the first `run`.
     pub fn add(&mut self, dir: PackDirectory, deleted: Deleted) {
         self.segments.push(Segment { dir, searcher: None, counted: false, deleted, ranks: None, top: None });
@@ -139,7 +194,7 @@ impl Search {
         // segments go as far as they can, to ask for many blocks at once.
         let mut complete = true;
         for i in 0..self.segments.len() {
-            complete &= self.count(i)?;
+            complete &= self.count(i)?; // opens the segment, too
         }
         if !complete {
             return Ok(None);
@@ -148,7 +203,7 @@ impl Search {
         let query = self.plan.query(&self.expansions);
         for s in &mut self.segments {
             if s.top.is_none() {
-                complete &= find_top(s, self.compiled.id, &*query, self.limit, &self.statistics)?;
+                complete &= find_top(s, &*query, self.limit, &self.statistics)?;
             }
         }
         if !complete {
@@ -261,7 +316,7 @@ fn too_many(p: &Prefix) -> Error {
 }
 
 /// Finds the best documents of one segment. `false` if a block is missing.
-fn find_top(s: &mut Segment, id: Field, q: &dyn Query, limit: usize, st: &Statistics) -> Result<bool> {
+fn find_top(s: &mut Segment, q: &dyn Query, limit: usize, st: &Statistics) -> Result<bool> {
     let Some(searcher) = &s.searcher else { return Ok(false) };
     if s.ranks.is_none() {
         let Some((best, cut)) = s.wait(top(searcher, q, limit, st, &s.deleted, None))? else { return Ok(false) };
@@ -271,11 +326,23 @@ fn find_top(s: &mut Segment, id: Field, q: &dyn Query, limit: usize, st: &Statis
         }
         // Several documents share the last place. The first `id`s get it, so that the answer
         // doesn't depend on where documents are stored.
-        s.ranks = s.wait(ranks(searcher, id))?;
+        s.ranks = s.wait(s.dir.ranks().map_err(Into::into))?;
     }
     let Some(ranks) = &s.ranks else { return Ok(false) };
     s.top = s.wait(top(searcher, q, limit, st, &s.deleted, Some(ranks)))?.map(|t| t.0);
     Ok(s.top.is_some())
+}
+
+/// The documents of a segment that don't match, or are deleted.
+fn others(s: &Segment, q: &dyn Query) -> tantivy::Result<Deleted> {
+    let Some(searcher) = &s.searcher else { return Ok(s.deleted.clone()) };
+    let r = searcher.segment_reader(0);
+    let mut out = Deleted::all(r.max_doc());
+    let weight = q.weight(EnableScoring::disabled_from_searcher(searcher))?;
+    weight.for_each_no_score(r, &mut |docs| {
+        docs.iter().filter(|d| !s.deleted.contains(**d)).for_each(|d| out.remove(*d));
+    })?;
+    Ok(out)
 }
 
 /// The best documents, and whether one with the same score as the last was left out.
@@ -316,24 +383,18 @@ fn top(
 
 /// The place of each document in `id` order. The dictionary of `id`s is sorted, and each belongs to
 /// one document.
-fn ranks(s: &Searcher, id: Field) -> tantivy::Result<Vec<u32>> {
-    let mut out = vec![];
-    for r in s.segment_readers() {
-        out.resize(r.max_doc() as usize, 0);
-        let index = r.inverted_index(id)?;
-        let mut ids = index.terms().stream()?;
-        let (mut rank, mut failed) = (0, None);
-        while ids.advance() {
-            match index.read_postings_from_terminfo(ids.value(), IndexRecordOption::Basic) {
-                Ok(p) if p.doc() != TERMINATED => out[p.doc() as usize] = rank,
-                Ok(_) => {}
-                Err(e) => failed = Some(e), // go on, to ask for all blocks at once
-            }
-            rank += 1;
+pub(super) fn ranks(s: &Searcher) -> tantivy::Result<Vec<u32>> {
+    let segment = s.segment_reader(0);
+    let mut out = vec![0; segment.max_doc() as usize];
+    let index = segment.inverted_index(s.schema().get_field(ID)?)?;
+    let mut ids = index.terms().stream()?;
+    let mut rank = 0;
+    while ids.advance() {
+        let p = index.read_postings_from_terminfo(ids.value(), IndexRecordOption::Basic)?;
+        if p.doc() != TERMINATED {
+            out[p.doc() as usize] = rank;
         }
-        if let Some(e) = failed {
-            return Err(e.into());
-        }
+        rank += 1;
     }
     Ok(out)
 }
@@ -403,7 +464,9 @@ fn expand(s: &Searcher, p: &Prefix) -> tantivy::Result<Vec<String>> {
     let mut out = vec![];
     for r in s.segment_readers() {
         let index = r.inverted_index(p.field)?;
-        let mut words = index.terms().range().ge(p.start.as_bytes()).into_stream()?;
+        // Both ends, so that only this part of the dictionary is read. No text contains the byte 0xff.
+        let end = [p.start.as_bytes(), &[0xff]].concat();
+        let mut words = index.terms().range().ge(p.start.as_bytes()).lt(end).limit(MAX_PREFIX_WORDS as u64 + 1).into_stream()?;
         while words.advance() && words.key().starts_with(p.start.as_bytes()) && out.len() <= MAX_PREFIX_WORDS {
             out.push(String::from_utf8_lossy(words.key()).into_owned());
         }

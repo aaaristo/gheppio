@@ -1,7 +1,7 @@
 # Gheppio design
 
 Status: draft, 2026-12-29. Steps 0 to 2 of the plan and the version numbers of step 3 exist (section 14),
-tested locally. The sizes marked "to measure" are starting guesses.
+tested locally and on AWS. Search by meaning (section 12) works locally. The sizes marked "to measure" are starting guesses.
 
 ## 1. Summary
 
@@ -24,7 +24,7 @@ collections, without running or paying for a search cluster.
 2. A search sees one consistent version of the index, even while it is being updated.
 3. The same index version and query give the same results in the same order on every cloud, except
    that hits with almost equal scores may swap places (section 6).
-4. No compute cost while idle. Only storage is paid for.
+4. Next to no compute cost while idle: only a short check every 5 minutes. Otherwise only storage is paid for.
 5. Everything can be tested locally, without a cloud account.
 
 ### Not in the first version
@@ -32,10 +32,10 @@ collections, without running or paying for a search cluster.
 - Access from browsers, or from anything else that isn't a Rondine app (section 9)
 - Search-as-you-type speed. Object storage is too slow for a guaranteed few milliseconds.
 - Analytics and aggregations over large result sets
-- Vector search (section 12)
 - One index shared by several clouds (section 11)
-- Very large indexes. The first target is 1 GB of index files per index (to measure), and about 120 MB
-  on Cloudflare for now, because cold searches of more are slow there (section 14).
+- Very large indexes. The first target is 1 GB of index files per index. AWS was
+  measured up to 400 MB (section 14). On Cloudflare we recommend at most about 120 MB for now, because cold
+  searches of more are slow there.
 
 ## 2. Concepts
 
@@ -100,7 +100,7 @@ it can be atomic.
 | Table | `{index}` / `call#{id}` | Sequence number given to a call from another app, kept for an hour |
 | Bucket | `{index}/batches/{id}` | Documents waiting to be indexed |
 | Bucket | `{index}/segments/{id}` | One segment, never modified |
-| Bucket | `{index}/deletes/{id}` | Which documents of a segment are no longer valid |
+| Bucket | `{index}/deletes/{id}` | Which documents of one or more segments are no longer valid |
 | Bucket | `{index}/removed/{id}` | Deletes that had a version, for a day (section 5) |
 
 **The manifest is one document** because Rondine batches are limited to 25 operations and documents to
@@ -110,9 +110,10 @@ the size of its file and footer. At about 200 bytes per segment, it has room for
 more segments than a search should ever open.
 
 **One file per segment.** Tantivy writes several files per segment. We pack them into one, with a
-footer that says where each part is, plus the parts every search needs: the word
-dictionary and the start of each field's index. In step 0 this halved the rounds of a cold search. The
-manifest stores the footer's length, so one request fetches exactly the footer.
+footer that says where each part is, plus the parts every search needs to open it: the start of each field's
+index and word dictionary. The dictionaries themselves are read in blocks (Tantivy's `quickwit` feature), so the
+footer has about 8 KB for a segment of 10 MB. The file also stores the order of its `id`s, which decides
+between equal scores. The manifest stores the footer's length, so one request fetches exactly the footer.
 
 ## 5. Adding documents
 
@@ -151,7 +152,7 @@ already been answered with `202` by then, so the caller isn't told.
 1. Reads the manifest and the batches after `applied`, in order, up to a size limit.
 2. Finds the current versions of those `id`s in existing segments and drops outdated changes. When an
    `id` occurs twice, the newest change wins.
-3. Builds one segment from the rest and writes new `deletes` files for what it replaces.
+3. Builds one segment from the rest and writes one new `deletes` file for what it replaces.
 4. Uploads the files, then, in one table batch, notes the files that are no longer listed and replaces the manifest **only if it hasn't changed** since step 1.
 
 If two handlers work at once, one manifest replacement fails and that handler starts again. It leaves
@@ -170,9 +171,9 @@ indexed alone; after six it is set aside: indexing continues without it, its fil
 `GET /indexes/{index}` reports it. A bucket that can't be reached doesn't count as a try.
 
 **Cost of replacing documents.** Step 2 looks up every incoming `id` in every segment, so each run
-reads all footers, four segments at a time. That is slow for many small batches into a large index.
+reads parts of all `id` dictionaries, four segments at a time. That is slow for many small batches into a large index.
 Two improvements are planned: a small filter that rules out most segments without reading their
-footer, and a setting to skip this step for indexes that only ever add documents.
+dictionary, and a setting to skip this step for indexes that only ever add documents.
 
 **Write rate.** Every accepted batch updates the same `counter` document. Firestore's guidance has
 long been about one sustained write per second to a single document (check the current figure), so
@@ -240,7 +241,7 @@ Scores can differ in the last digit between platforms, because BM25 uses a logar
 platform's maths library rounds slightly differently. Two clouds with the same documents can also
 have merged at different times, which changes the statistics while deleted documents still count.
 
-**Limits per search** (to measure): 100 results, 10 terms, 1,000 matches for one `prefix*`, and a byte
+**Limits per search** (to measure): 100 results, 20 words, 1,000 matches for one `prefix*`, and a byte
 budget. A search that exceeds the budget fails with a clear error and never returns partial results
 silently.
 
@@ -302,8 +303,8 @@ large for a Worker. They aren't in the first version.
 
 | Gap | Why | Until then |
 |---|---|---|
-| A real deployment on each cloud | Never done yet | Local only |
-| A portable time limit for message handlers | Merges must know how long they have | Small merges |
+| A real deployment on each cloud | AWS works, the others were never tried | Local and AWS |
+| A portable limit for the time and computing of message handlers | Merges and embedding must know how long they have | Small merges, a few texts per run |
 | Uploading a file in parts | Segments larger than memory | 16 MB cap |
 | Reading many ranges at once (`get_ranges`), if possible from a cache for files that never change | Cloudflare allows 6 storage requests at a time, so many small reads are slow there | Many `get_range` calls; about 120 MB per index on Cloudflare |
 | Building Tantivy's random-number dependencies for WebAssembly | `getrandom` and `uuid` need a compiler flag and a feature that only the final build can set | Checked by hand |
@@ -321,11 +322,146 @@ Copying is a natural next step. Segments never change, so a second cloud can cop
 the manifest, in that order, and always has a complete version. One deployment accepts writes and the
 others only search. This needs copying between clouds, which Rondine doesn't have yet.
 
-## 12. Later: vector search
+## 12. Search by meaning
 
-Vectors could be stored in the same segments and combined with text ranking. Creating them needs a
-model, so it depends on the model bindings planned for Stormo. Stormo's memory search would be a
-natural first user.
+Status: works locally since 2026-12-29, not tried on a cloud. Numbers marked "to measure" are starting guesses.
+
+A text model turns each document into a **vector**, 384 numbers that stand for its meaning. Texts with a
+similar meaning have similar vectors, even without a word in common or in different languages. It is an
+optional part of an index: an index that doesn't ask for it never loads the model and works as before.
+
+### What it looks like
+
+```http
+PUT /indexes/notes
+{ "fields": { "title": { "type": "text", "stored": true }, "body": { "type": "text" } },
+  "meaning": { "fields": ["title", "body"] } }
+
+POST /indexes/notes/search
+{ "query": "birds that stay still in the air", "match": "both", "limit": 10 }
+→ 200 { "sequence": 418, "without_vector": 12, "hits": [ ... ] }
+```
+
+- **`meaning.fields`** are text fields. Their texts are joined in this order, one per line, into the text
+  that the model reads. A document gets one vector.
+- **`match`** is `words` (the default, as today), `meaning` or `both`. An index without `meaning` answers
+  `400` to the last two.
+- **`filter` applies to all three**, before comparing vectors, so the best hits among the documents that
+  match are found, and never fewer than exist.
+- **`-excluded` words also exclude documents by meaning.** The model gets the rest of the query as plain
+  text, without quotes, `*` and field names. Clauses on keyword and date fields apply to words only. If
+  nothing is left for the model, `meaning` answers `400` and `both` searches by words. The limit of 20 words
+  doesn't apply to `meaning`.
+- **`without_vector`** counts documents that can't be found by meaning yet. `at_least` waits for words only.
+- **There is always a nearest document.** A search by meaning returns hits even if nothing fits, and no fixed
+  score separates good from bad ones: unrelated texts still get about 0.7.
+- `meaning` is chosen when an index is created, like its fields. Adding it later means a new index, because
+  Gheppio doesn't keep texts that aren't `stored`.
+
+**Combining words and meaning.** BM25 scores and similarities can't be added, so only the ranks count
+(reciprocal rank fusion): a document gets `1 / (60 + rank)` from each of the two lists, 100 long, that it is in.
+With `both`, `score` is that sum; with `meaning`, it is the similarity. Equal scores are ordered by `id`.
+
+### The model
+
+`multilingual-e5-small-1` in the crate `gheppio-embed`: about 100 languages, the same bits on every cloud. The
+schema stores its name. Vectors of different models are never mixed, so a new model means a new index. A
+hosted model could later be another choice, marked as not portable.
+
+It reads 512 tokens, about 350 English words, and ignores the rest. **Longer texts need passages**
+(section 5). `GET /indexes/{index}` reports how many documents were cut.
+
+**Getting it into the bucket.** The model is a public file of 125 MB that never changes. Creating the first
+index with `meaning` queues 30 messages, one per part of 4 MB. Each fetches its range with `ctx.fetch`, compares it
+with a SHA-256 in Gheppio's source and stores it as `.models/{model}/{part}`, a name no index can have. A part that
+exists isn't fetched again. This stays within Rondine's limits: 20 MB per answer, and uploads from memory.
+The server supports ranges, tried from a laptop; from a cloud it is to be checked. A deployment without internet
+access can upload the parts by hand. Until the parts are there, documents wait for their vectors, and searches
+by meaning answer `503`.
+
+**Memory** (step 1, [`experiments/embed-wasm`](experiments/embed-wasm/README.md)). Both fit in a Worker's 128 MB
+if these rules are kept, on every cloud alike:
+
+1. Only the 16,000 most frequent words stay in memory: 34 MB, the first 9 parts. Rarer ones are read by range.
+2. The model is dropped before a segment is built or merged. No embedding starts while that runs.
+3. A request never waits for a load that another one started, because Workers forbid it. Requests share one buffer,
+   and each fetches the parts still missing, two at a time.
+
+### Storage
+
+| Where | Key | Content |
+|---|---|---|
+| Bucket | `{index}/texts/{id}` | Texts of a segment that wait for vectors, by document number |
+| Bucket | `{index}/vectors/{id}` | Vectors for documents of one segment |
+| Bucket | `.models/{model}/{part}` | The model |
+
+A segment's entry in the manifest gets the ids and counts of its `texts` file and `vectors` files. Like all files
+they never change, and are retired and cleaned up in the same way (section 7).
+
+**Vectors are not inside the segment file**, because the segment is finished long before they are. A `vectors`
+file has a row per document, with its number, a scale and the vector in 8-bit numbers (392 bytes), and at the end
+a hash of each text, which most searches don't read. One file can serve several segments. 100,000 passages take
+about 41 MB.
+
+| Event | What happens to vectors |
+|---|---|
+| Delete, replace | Nothing. The segment's `deletes` file hides the document in both kinds of search |
+| Older `version` | Dropped while indexing, before anything is embedded |
+| Replaced, same text | The old vector is copied. Indexing compares the hashes when it finds the old document |
+| Merge | Vectors and waiting texts are copied with their new document numbers. Nothing is embedded again |
+
+Indexes with `meaning` get format 3, so that an older Gheppio refuses them instead of losing their
+vectors. Others keep format 2.
+
+### Making the vectors
+
+1. **Indexing** works as before, and documents are searchable by words within seconds. The same run copies
+   the vectors of unchanged texts and writes the others to the segment's `texts` file, the first 8 KB of each.
+2. The texts are divided into four shares (to measure) by their hash, and it queues an `embed-texts` message for each
+   share that got some. A row `embedding#{share}` says which chain of messages works on a share, for 5 minutes after
+   each run. Others leave it alone, so that nothing is embedded twice. Before giving the share up, a chain
+   looks once more for texts that arrived at the last moment.
+3. A run embeds up to 2,500 tokens, about five long passages, and writes them to a `vectors` file. The limit is in
+   tokens because a Worker's clock stands still while it computes, and a run may use 30 seconds there.
+4. It replaces the manifest if it hasn't changed. Otherwise it reads it again and looks for its texts, by hash,
+   in the segments that still wait. So a merge in between costs no work.
+5. When a segment has more than eight `vectors` files, they become one. When no text waits, `texts` is
+   retired. If more is waiting, the run queues the next one.
+
+**No document can be lost**, because it is in the index before the model sees it:
+
+- A crash or lost message leaves the text waiting. The hourly clean-up queues it again, and asks for missing parts of
+  the model.
+- Tries are counted before the work starts, as for batches. After three, texts are embedded one at a time. After six,
+  a text is set aside: found by words only, and reported by `GET /indexes/{index}`.
+- A bucket that can't be reached, or a model that hasn't arrived, doesn't count as a try.
+
+**Expect it to be slow.** A long passage took about 1.7 s on a laptop and 1.3 to 4 s on Cloudflare. Loading 100,000
+long passages would take about a day with four runs in parallel. Short texts are much faster.
+
+### Searching
+
+1. Read the manifest. Turn the query into a vector while the footers are fetched.
+2. Find the documents that `filter` and `-excluded` allow, and read their order by `id`, for equal scores.
+3. Read the `vectors` files in pieces of 4 MB, compare, keep the best 100 and release the piece. Memory stays the same
+   however large the index is. If a filter leaves few documents, only their part of the file is read.
+4. For `both`, combine the list with that of the search by words, which ran while the query became a vector.
+5. Fetch stored fields for the final hits.
+
+**Comparing with all vectors is exact, and good enough up to about 100,000 passages** (to measure). Comparing
+takes 3 ms on a laptop; reading the 39 MB is what counts, probably 1 to 2 s on Cloudflare and less for smaller
+indexes. The limit of 64 MB per search (section 6) ends it at about 160,000, with a clear error.
+
+**Beyond that: groups.** While merging, similar vectors are stored next to each other, and the file starts with the
+centre of each group. A search reads the centres, then only the nearest groups: two rounds and perhaps a
+tenth of the bytes, but it can miss a hit. Graph indexes such as HNSW need many small reads that depend on each
+other, which is slow on object storage. Files already list document numbers, so groups don't need a new layout.
+
+### Not planned yet
+
+- Vectors made by the calling app, or several vectors per document
+- Finding documents similar to a given one
+- Searching images or sound
 
 ## 13. Testing
 
@@ -335,6 +471,9 @@ natural first user.
 - **Races.** Two indexers and a merge at once, always ending in a valid manifest.
 - **Same results everywhere.** One set of documents and queries runs on every target,
   allowing for the last digit of scores.
+- **Search by meaning.** Most tests use a fake model that makes vectors from words, and a few the real one. The nearest
+  documents must equal those of a plain comparison with all vectors. The crash, race and same-results tests
+  also cover embedding, merges during it, and a model that fails.
 - **Measurements.** Requests, bytes, time and memory per search, for 1, 8, 32 and 64 segments.
 
 ## 14. Plan
@@ -346,6 +485,7 @@ natural first user.
 | 2. Updates | Replace, delete, merge, clean up | Race tests pass |
 | 3. Service | Version numbers for documents, limits | Another app can use it with `.send_later()`, in any order |
 | 4. Clouds | A deploy crate that is always private. AWS first, then Cloudflare, Azure and Google Cloud | Same results on each, costs measured |
+| 5. Meaning | Search by meaning (section 12) | Same nearest documents as an exact comparison, crash and race tests pass, memory measured on Cloudflare |
 
 **Step 0 checks**, in a plain Worker, with an unpatched Tantivy first:
 
@@ -372,10 +512,28 @@ replacing documents in large indexes, on each cloud.
 
 **Step 3:** version numbers are done locally (2026-12-29). Random changes, late, repeated and without a
 version, must end like a simple model that applies them one by one. A request is limited to 1,000 changes.
-Still to do, once a real cloud has been measured: refusing changes when too many wait, and warning before
-an index gets too large to search.
+Still to do: refusing changes when too many wait, and warning before an index gets too large to search.
 
-**Step 4:** the deploy crate describes AWS (2026-12-29). Nothing has been deployed.
+**Step 4:** Gheppio ran on AWS (2026-12-29), with made-up documents of about 2 KB, a tenth of them replacements:
+
+| Index | Search | One indexing run |
+|---|---|---|
+| 15 MB, 7,000 documents | 55 to 180 ms | 1 to 2 s |
+| 100 MB, 63,000 documents | 250 to 640 ms | about 2 s |
+| 400 MB, 260,000 documents | refused | about 9 s, at most 18 s |
+
+No batch was set aside, and memory stayed at 112 MB or less. It showed two problems, both fixed since then, but
+not yet measured again on AWS:
+
+- **The footers were 17% of the index**, because they held complete word dictionaries. At about 375 MB they alone
+  exceeded the 64 MB a search may read. Now dictionaries are read in blocks: a search reads about 0.3 to 0.6 MB
+  of a 10 MB segment instead of 2 MB or more, for one more round.
+- **14,000 `deletes` files for 290 batches**, one per batch and segment, were most of the cost. Now a batch writes one.
+
+**Step 5:** Tantivy and the model fit together in Cloudflare's local runtime, and search by meaning works locally
+(2026-12-29, section 12). Its results equal an exact comparison, with a fake model and with the real one, and crashes
+and races lose no vector. Still to measure on Cloudflare and AWS: memory, time per passage, and how long searches
+wait while the same Worker embeds.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 
@@ -392,6 +550,8 @@ an index gets too large to search.
 | Cold searches of large indexes are too slow on Cloudflare: 6 connections and 128 MB per Worker | `get_ranges` in Rondine, and a smaller size target there until then. Splitting a search over several Workers doesn't help: they share the 6 connections of the first request |
 | A plain Worker on Cloudflare's free plan can't index | Ask for the paid plan. Indexing in a Durable Object may work on the free one (not tried) |
 | Many tiny segments from frequent small writes | Index waiting batches together; merge early |
+| Memory for Tantivy and the model together is tight in a Worker: up to 119 of 128 MB with 2 merges and 2 searches at once, without JavaScript's copies | The rules in section 12; measure on Cloudflare before a release. If it fails, a small private app of its own makes the vectors |
+| A search waits while the same Worker embeds a passage, 1 to 4 s | Pause between passages; measure. The separate app would solve this too |
 | Tantivy changes its file format | Pin the version; store it in the manifest; test upgrades |
 | Storage request charges exceed the savings on busy indexes | Measure; publish the point where a server is cheaper |
 
@@ -402,3 +562,5 @@ an index gets too large to search.
    is less needed.
 2. What is the first real use: Stormo's memory, documentation search, or something else?
 3. Which languages matter first?
+4. Is a day for 100,000 long passages fast enough? More runs in parallel are faster, but use up more of an account's
+   limit on functions that run at once.

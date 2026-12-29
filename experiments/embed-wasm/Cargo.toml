@@ -1,0 +1,26 @@
+# Step 1 of search by meaning. Throwaway code, on purpose outside the main workspace.
+[workspace]
+
+[package]
+name = "embed-wasm-experiment"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["model"]
+model = ["dep:gheppio-embed"]
+
+[dependencies]
+gheppio-embed = { path = "../../crates/gheppio-embed", optional = true }
+tantivy-wasm-experiment = { path = "../tantivy-wasm" }
+serde_json = "1"
+wasm-bindgen = "=0.2.131"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

@@ -1,6 +1,6 @@
 [package]
 name = "gheppio"
-description = "Full-text search that runs on any cloud and costs nothing in compute while idle"
+description = "Search by words and meaning that runs on any cloud and costs nothing in compute while idle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,9 +12,11 @@ categories = ["database-implementations", "web-programming"]
 
 [dependencies]
 futures.workspace = true
+gheppio-embed.workspace = true
 rondine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tantivy.workspace = true
 unicode-segmentation.workspace = true
 

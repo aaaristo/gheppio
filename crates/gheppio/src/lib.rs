@@ -10,6 +10,7 @@ pub mod indexing;
 pub mod model;
 pub mod searching;
 pub mod upkeep;
+pub mod versions;
 #[cfg(test)]
 mod tests;
 

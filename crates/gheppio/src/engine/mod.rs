@@ -13,7 +13,7 @@ pub use deleted::{deleted_since, Deleted};
 pub use document::Document;
 pub use pack::{PackDirectory, BLOCK};
 pub use schema::{FieldType, IndexSchema};
-pub use search::{find, Hit, Search, SearchRequest};
+pub use search::{find, Found, Hit, Search, SearchRequest};
 pub use text::TEXT_RULES;
 
 use rondine::{Error, Result};
@@ -191,6 +191,7 @@ mod tests {
         // `id`s in another order than the documents, and many equal texts
         for (i, d) in documents.iter_mut().enumerate() {
             d.id = format!("d{:04}", i * 7 % 1_200);
+            d.version = (i % 2 == 0).then_some(u64::MAX - i as u64);
             if i % 3 == 0 {
                 d.fields = documents_with("w1 w2");
             }
@@ -204,9 +205,9 @@ mod tests {
                 match n < 2 && i % 5 == n {
                     true => {
                         let dir = PackDirectory::whole(s.bytes.clone(), s.footer).unwrap();
-                        let found = find(&schema, &dir, [d.id.as_str(), "none"].into_iter()).unwrap().unwrap();
-                        assert_eq!(found, [i as u32]);
-                        deleted.insert(found[0]);
+                        let found = find(&schema, &dir, &["none", d.id.as_str()], true).unwrap().unwrap();
+                        assert_eq!(found, [Found { id: 1, doc: i as u32, version: d.version }]);
+                        deleted.insert(found[0].doc);
                     }
                     false => left.push(d),
                 }

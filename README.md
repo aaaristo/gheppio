@@ -19,6 +19,10 @@ POST /indexes/notes/documents  { "put": [{ "id": "n1", "title": "Kestrels", "own
 POST /indexes/notes/search     { "query": "kestrel*", "filter": { "owner": "ada" } }
 ```
 
+Give documents a `version` that grows with each change, such as `{ "id": "n1", "version": 7, .. }`, if
+changes may arrive out of order: an older one is then ignored. Deletes can have one too:
+`"delete": [{ "id": "n0", "version": 8 }]`.
+
 From another Rondine app, declared with `App::new("notes").calls("gheppio")`:
 
 ```rust

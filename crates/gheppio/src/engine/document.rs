@@ -20,6 +20,9 @@ pub struct Document {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Higher is newer. An older version never replaces a newer one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }
@@ -79,6 +82,9 @@ impl Document {
         d.add_text(c.id, &self.id);
         if let Some(p) = &self.parent {
             d.add_text(c.parent, p);
+        }
+        if let Some(v) = self.version {
+            d.add_u64(c.version, v);
         }
         for (name, v) in &self.fields {
             let wrong = || Error::internal(format!("document `{}`: field `{name}` doesn't fit the schema", self.id));

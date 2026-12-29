@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "gheppio"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "futures",
  "rondine",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "gheppio-deploy"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "gheppio",
  "rondine-deploy",

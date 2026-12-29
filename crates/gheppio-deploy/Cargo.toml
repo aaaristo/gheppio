@@ -1,0 +1,14 @@
+[package]
+name = "gheppio-deploy"
+description = "Where Gheppio runs, for the rondine command"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+gheppio.workspace = true
+rondine-deploy.workspace = true

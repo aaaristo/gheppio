@@ -288,7 +288,8 @@ large for a Worker. They aren't in the first version.
 
 - **Gheppio is always a private app** (`Env::new().private()`). The cloud lets in only the apps that
   have permission to call it, on every target, so there are no API keys. Gheppio itself checks nothing:
-  a deployment without `.private()` would be open to everyone.
+  a deployment without `.private()` would be open to everyone. `crates/gheppio-deploy` sets it for all
+  clouds, and a test fails if one is left out.
 - **Every app that may call can do everything**, on every index, because Rondine doesn't say which app is
   calling. Apps that must not see each other's data need a Gheppio deployment each.
 - **The calling app decides what its users may see.** It adds the filter, such as `owner = ada`, and
@@ -373,6 +374,8 @@ replacing documents in large indexes, on each cloud.
 version, must end like a simple model that applies them one by one. A request is limited to 1,000 changes.
 Still to do, once a real cloud has been measured: refusing changes when too many wait, and warning before
 an index gets too large to search.
+
+**Step 4:** the deploy crate describes AWS (2026-12-29). Nothing has been deployed.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 

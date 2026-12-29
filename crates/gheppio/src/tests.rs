@@ -352,9 +352,11 @@ async fn a_crash_after_any_step_loses_nothing() {
             let gone = format!("a{}", (b - 2).max(0));
             let delete = if b >= 2 { vec![&gone] } else { vec![] };
             let req = json!({ "put": put, "delete": delete });
+            let before = CRASHED.with_borrow(|c| c.len());
             let res = rt.call(RawRequest::post("/indexes/notes/documents").json(&req)).await;
-            // what was not accepted must have no effect
-            if res.status.as_u16() == 202 {
+            // what was not accepted must have no effect; after this step only the answer is missing
+            let answer_lost = CRASHED.with_borrow(|c| c[before..].contains(&"accept: batch noted"));
+            if res.status.as_u16() == 202 || answer_lost {
                 expected.insert(format!("a{b}"));
                 expected.insert(format!("same v{b}"));
                 if b > 0 {
@@ -404,7 +406,7 @@ async fn a_crash_after_any_step_loses_nothing() {
         let rows: Vec<_> = rows.items.iter().map(|r| r.item.as_str()).filter(|i| *i != TRIAL).collect();
         assert_eq!(rows, [COUNTER, MANIFEST], "{at}");
     }
-    let all = ["accept: file written", "clean up: abandoned file deleted", "clean up: file deleted", "clean up: retired files deleted",
+    let all = ["accept: batch noted", "accept: file written", "clean up: abandoned file deleted", "clean up: file deleted", "clean up: retired files deleted",
         "index: deletes uploaded", "index: manifest replaced", "index: segment built", "index: segment uploaded", "index: started",
         "index: try noted", "merge: manifest replaced", "merge: segment built", "merge: segment uploaded"];
     assert_eq!(steps, BTreeSet::from(all));
@@ -645,4 +647,43 @@ async fn a_repeated_call_changes_nothing() {
     let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).sort_key(SortKey::begins_with(CALL_PREFIX)).await.unwrap();
     assert!(rows.items.is_empty());
     assert_eq!(stored(&rt).await, listed(&current(&rt).await));
+}
+
+/// Another Rondine app uses Gheppio through `ctx.app`, both waiting for answers and sending later.
+#[tokio::test]
+async fn another_app_calls_gheppio() {
+    let gheppio = runtime();
+    let notes = LocalRuntime::builder(App::new("notes").calls("gheppio"))
+        .manual_clock(Timestamp::from_millis(1_800_000_000_000))
+        .called_app("gheppio", gheppio.clone())
+        .build()
+        .unwrap();
+    let app = || notes.ctx().app("gheppio");
+    let fields = json!({ "fields": { "body": { "type": "text" } } });
+    app().put("/indexes/notes").json(&fields).await.unwrap().error_for_status().unwrap();
+
+    // accepted, but the answer gets lost, so Rondine delivers the call again
+    let put = |body: &str| json!({ "put": [{ "id": "n1", "body": body }] });
+    app().post("/indexes/notes/documents").json(&put("kestrel")).send_later().await.unwrap();
+    CRASHED.take();
+    CRASH.set(Some(Crash::At("accept: batch noted")));
+    notes.drain().await.unwrap();
+    CRASH.take();
+    assert_eq!(CRASHED.take(), ["accept: batch noted"]);
+    assert_eq!(info(&gheppio).await.accepted, 1);
+
+    // a newer change overtakes the second delivery, and stays
+    let res = app().post("/indexes/notes/documents").json(&put("falcon")).await.unwrap().error_for_status().unwrap();
+    let newest = res.json::<Accepted>().unwrap().sequence;
+    notes.advance(1.hours());
+    notes.drain().await.unwrap();
+    assert!(notes.dead_letters().unwrap().is_empty());
+    gheppio.drain().await.unwrap();
+    assert_eq!((newest, info(&gheppio).await.accepted), (2, 2));
+
+    let search = |query: &'static str| {
+        let call = app().post("/indexes/notes/search").json(&json!({ "query": query, "at_least": newest }));
+        async move { call.await.unwrap().error_for_status().unwrap().json::<SearchResponse>().unwrap().hits.len() }
+    };
+    assert_eq!((search("falcon").await, search("kestrel").await), (1, 0));
 }

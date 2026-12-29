@@ -1,5 +1,5 @@
-//! The HTTP API (DESIGN.md, section 3). Access control is step 3 of the plan: until then, anyone
-//! who can reach the service can use it.
+//! The HTTP API (DESIGN.md, section 3). It doesn't check who is calling: Gheppio is always deployed
+//! as a private app, so the cloud only lets in other apps with permission (section 9).
 
 use std::collections::{BTreeMap, BTreeSet};
 

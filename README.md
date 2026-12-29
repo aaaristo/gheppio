@@ -6,8 +6,10 @@ laptop, and costs nothing in compute while idle. Built on
 hovers in place while it searches the ground below. Say "GEP-pyo", with a hard G.
 
 **Status: early.** It works locally: create an index, add, replace and delete documents, and search
-them. Don't deploy it where others can reach it: there are no API keys yet. It hasn't been tested on a
-real cloud either.
+them. It hasn't been tested on a real cloud yet.
+
+**Private by design.** Gheppio serves your other Rondine apps, not browsers. It doesn't check who is
+calling, so always deploy it with `Env::new().private()`: then the cloud only lets in your apps.
 
 ```http
 PUT  /indexes/notes            { "fields": { "title": { "type": "text", "boost": 2, "stored": true },
@@ -15,6 +17,14 @@ PUT  /indexes/notes            { "fields": { "title": { "type": "text", "boost":
 POST /indexes/notes/documents  { "put": [{ "id": "n1", "title": "Kestrels", "owner": "ada" }],
                                  "delete": ["n0"] }
 POST /indexes/notes/search     { "query": "kestrel*", "filter": { "owner": "ada" } }
+```
+
+From another Rondine app, declared with `App::new("notes").calls("gheppio")`:
+
+```rust
+let query = json!({ "query": "kestrel*", "filter": { "owner": "ada" } });
+let found: serde_json::Value =
+    ctx.app("gheppio").post("/indexes/notes/search").json(&query).await?.error_for_status()?.json()?;
 ```
 
 Run the tests with `cargo test`. [`DESIGN.md`](DESIGN.md) explains how it works and what comes next.

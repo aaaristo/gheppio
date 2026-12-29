@@ -1,0 +1,17 @@
+[package]
+name = "gheppio-embed"
+description = "Text embeddings in Rust for Gheppio: the same vectors on every cloud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+# until Gheppio can search by meaning
+publish = false
+
+[dependencies]
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

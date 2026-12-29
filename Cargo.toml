@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/gheppio", "crates/gheppio-deploy"]
+members = ["crates/gheppio", "crates/gheppio-deploy", "crates/gheppio-embed"]
 exclude = ["experiments"]
 
 [workspace.package]
@@ -27,3 +27,7 @@ unicode-segmentation = "1"
 # Tests build and search many small indexes; unoptimised Tantivy is very slow.
 [profile.dev.package."*"]
 opt-level = 2
+
+# without this, the model takes minutes per text in debug builds
+[profile.dev.package.gheppio-embed]
+opt-level = 3

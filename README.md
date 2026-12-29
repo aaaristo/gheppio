@@ -1,7 +1,7 @@
 # Gheppio
 
 Full-text search that runs in your own AWS, Azure, Google Cloud or Cloudflare account, or on your
-laptop, and costs nothing in compute while idle.
+laptop, and costs next to nothing in compute while idle.
 
 **Built on [Rondine](https://github.com/aaaristo/rondine) and
 [Tantivy](https://github.com/quickwit-oss/tantivy).** Rondine runs the same code on every cloud. Tantivy, a
@@ -10,8 +10,9 @@ search library in Rust inspired by Apache Lucene, builds and searches the index.
 *Gheppio* is Italian for kestrel, the bird that hovers in place while it searches the ground below. Say
 "GEP-pyo", with a hard G.
 
-**Status: early.** It works locally: create an index, add, replace and delete documents, and search
-them. It hasn't been tested on a real cloud yet.
+**Status: early.** Create an index, add, replace and delete documents, and search them. It works locally and
+was tested on AWS, where searches took 55 to 640 ms in indexes of up to 100 MB. Above about 375 MB they are
+refused for now. The other clouds haven't been tried yet.
 
 **Private by design.** Gheppio serves your other Rondine apps, not browsers. It doesn't check who is
 calling: the cloud only lets in your apps, because `gheppio-deploy` makes every deployment private.
@@ -38,7 +39,7 @@ let found: serde_json::Value =
 
 ## Deploying
 
-Not tried on a real account yet. In a clone of this repository, you need Docker and Rondine's command
+Tried on AWS only. In a clone of this repository, you need Docker and Rondine's command
 (`cargo install rondine-cli --locked`). Your account stays out of the source:
 
 ```sh

@@ -8,7 +8,7 @@ use rondine::prelude::*;
 
 use crate::engine::vectors::Query;
 use crate::engine::{Deleted, Hit, Match, PackDirectory, Search, SearchRequest, MAX_LIMIT};
-use crate::model::{deletes_path, manifest, segment_path, Files, Manifest};
+use crate::model::{deletes_path, find, segment_path, Files, Index, Manifest};
 use crate::meaning::{self, Among};
 use crate::embedder;
 
@@ -34,7 +34,7 @@ impl Budget {
 }
 
 /// Searches one version of the index.
-pub async fn search(ctx: &Ctx, index: &str, m: &Manifest, request: &SearchRequest) -> Result<Vec<Hit>> {
+pub async fn search(ctx: &Ctx, index: &Index, m: &Manifest, request: &SearchRequest) -> Result<Vec<Hit>> {
     let budget = Budget::new();
     let mut by_words = Search::new(&m.schema, request)?;
     if request.by == Match::Words {
@@ -115,7 +115,7 @@ fn add_segments(search: &mut Search, segments: &[(PackDirectory, Deleted)]) {
 }
 
 /// Reads what every search needs of each segment.
-async fn open(ctx: &Ctx, index: &str, m: &Manifest, budget: &Budget) -> Result<Vec<(PackDirectory, Deleted)>> {
+async fn open(ctx: &Ctx, index: &Index, m: &Manifest, budget: &Budget) -> Result<Vec<(PackDirectory, Deleted)>> {
     budget.spend(m.segments.iter().map(|s| s.footer).sum())?;
     // the footer of each segment, then the deleted documents of those that have some
     let mut parts: Vec<Part> =
@@ -136,7 +136,7 @@ async fn open(ctx: &Ctx, index: &str, m: &Manifest, budget: &Budget) -> Result<V
     Ok(out)
 }
 
-async fn run(ctx: &Ctx, index: &str, m: &Manifest, search: &mut Search, budget: &Budget) -> Result<Vec<Hit>> {
+async fn run(ctx: &Ctx, index: &Index, m: &Manifest, search: &mut Search, budget: &Budget) -> Result<Vec<Hit>> {
     loop {
         if let Some(hits) = search.run()? {
             return Ok(hits);
@@ -145,7 +145,7 @@ async fn run(ctx: &Ctx, index: &str, m: &Manifest, search: &mut Search, budget: 
     }
 }
 
-async fn fetch_missing(ctx: &Ctx, index: &str, m: &Manifest, search: &Search, budget: &Budget) -> Result<()> {
+async fn fetch_missing(ctx: &Ctx, index: &Index, m: &Manifest, search: &Search, budget: &Budget) -> Result<()> {
     let missing = search.take_missing();
     if missing.is_empty() {
         return Err(Error::internal("a search stopped without saying what it needs"));
@@ -177,12 +177,12 @@ pub(crate) async fn fetch_all(ctx: &Ctx, parts: Vec<Part>) -> Result<Vec<Bytes>>
 }
 
 /// The current version of the index, once it includes batch `at_least`.
-pub async fn version(ctx: &Ctx, index: &str, at_least: Option<u64>) -> ApiResult<Manifest> {
+pub async fn version(ctx: &Ctx, name: &str, at_least: Option<u64>) -> ApiResult<(Index, Manifest)> {
     let wanted = at_least.unwrap_or(0);
     for wait in [100, 200, 400, 800, 1500, 2000, 0] {
-        let (_, m) = manifest(ctx, index).await?;
+        let (index, m) = find(ctx, name).await?;
         if m.applied >= wanted {
-            return Ok(m);
+            return Ok((index, m));
         }
         ctx.sleep(std::time::Duration::from_millis(wait)).await;
     }

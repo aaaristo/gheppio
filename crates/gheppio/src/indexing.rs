@@ -31,7 +31,7 @@ const PARALLEL_SEGMENTS: usize = 4;
 
 /// Stores a batch and gives it the next sequence number. A call with the same id as an earlier one
 /// changes nothing and gets the earlier number: accepted again, it could undo newer changes.
-pub async fn accept(ctx: &Ctx, index: &str, changes: &Changes, call: Option<&str>) -> Result<u64> {
+pub async fn accept(ctx: &Ctx, index: &Index, changes: &Changes, call: Option<&str>) -> Result<u64> {
     if let Some(sequence) = earlier(ctx, index, call).await? {
         return Ok(sequence);
     }
@@ -48,7 +48,7 @@ pub async fn accept(ctx: &Ctx, index: &str, changes: &Changes, call: Option<&str
         counter.data = Data::Counter(sequence);
         let batch = Batch { sequence, file, size, documents: (changes.put.len() + changes.delete.len()) as u32 };
         let mut write = table
-            .batch(Record::partition(&index.to_string()))
+            .batch(Record::partition(&index.name))
             .replace(&counter)
             .insert(&Record::new(index, ctx.now(), Data::Batch(batch)));
         if let Some(id) = call {
@@ -72,7 +72,7 @@ pub async fn accept(ctx: &Ctx, index: &str, changes: &Changes, call: Option<&str
     Err(Error::unavailable("too many batches are being added to this index at once; try again"))
 }
 
-async fn earlier(ctx: &Ctx, index: &str, call: Option<&str>) -> Result<Option<u64>> {
+async fn earlier(ctx: &Ctx, index: &Index, call: Option<&str>) -> Result<Option<u64>> {
     let Some(id) = call else { return Ok(None) };
     let row = ctx.table::<Record>().get(&Record::item(index, &format!("{CALL_PREFIX}{id}"))).await?;
     Ok(row.and_then(|r| if let Data::Call(sequence) = r.data { Some(sequence) } else { None }))
@@ -82,7 +82,11 @@ async fn earlier(ctx: &Ctx, index: &str, call: Option<&str>) -> Result<Option<u6
 pub async fn record_changed(ctx: Ctx, change: Change<Record>) -> Result<()> {
     if let Change::Upsert(r) = change {
         if matches!(r.data, Data::Batch(_)) {
-            ctx.send(IndexBatches { index: r.index.clone(), chain: ctx.ulid() }).await?;
+            let index = r.owner().ok_or_else(|| Error::internal("a batch without an index"))?;
+            ctx.send(IndexBatches { index, chain: ctx.ulid() }).await?;
+        }
+        if let Data::Deleted(d) = &r.data {
+            ctx.send(RemoveIndex { index: Index { name: r.index.clone(), id: d.id } }).await?;
         }
     }
     Ok(())
@@ -95,8 +99,9 @@ pub async fn requeue_waiting(ctx: Ctx, _tick: Tick) -> Result<()> {
     let mut waiting = ctx.table::<Record>().query(Record::by_kind(&"batch".to_string())).sort_key(SortKey::lt(&old)).stream();
     let mut indexes = BTreeSet::new();
     while let Some(r) = waiting.try_next().await? {
-        if indexes.insert(r.index.clone()) {
-            ctx.send(IndexBatches { index: r.index.clone(), chain: ctx.ulid() }).await?;
+        let Some(index) = r.owner() else { continue };
+        if indexes.insert(index.clone()) {
+            ctx.send(IndexBatches { index, chain: ctx.ulid() }).await?;
         }
     }
     Ok(())
@@ -104,7 +109,8 @@ pub async fn requeue_waiting(ctx: Ctx, _tick: Tick) -> Result<()> {
 
 #[on_message]
 pub async fn index_batches(ctx: Ctx, msg: IndexBatches) -> Result<()> {
-    run(&ctx, msg).await
+    let index = msg.index.clone();
+    unless_deleted(&ctx, &index, run(&ctx, msg).await).await
 }
 
 pub(crate) async fn run(ctx: &Ctx, msg: IndexBatches) -> Result<()> {
@@ -135,6 +141,8 @@ async fn hold(ctx: &Ctx, msg: &IndexBatches) -> Result<bool> {
         let now = ctx.now();
         let new = Data::Indexing(Indexing { holder: msg.chain, until: now + HOLD });
         let taken = match table.get(&Record::item(&msg.index, INDEXING)).await? {
+            // a late message must leave nothing behind for an index that is gone
+            None if is_deleted(ctx, &msg.index).await? => return Ok(false),
             None => table.insert(&Record::new(&msg.index, now, new)).await.map(|_| ()),
             Some(mut doc) => {
                 if let Data::Indexing(i) = &doc.data {
@@ -162,21 +170,21 @@ async fn hold(ctx: &Ctx, msg: &IndexBatches) -> Result<bool> {
 
 /// Whether batches were accepted that the index doesn't include. Unlike a query, reading single rows
 /// is certain to see the latest writes.
-async fn behind(ctx: &Ctx, index: &str) -> Result<bool> {
+async fn behind(ctx: &Ctx, index: &Index) -> Result<bool> {
     let counter = ctx.table::<Record>().get(&Record::item(index, COUNTER)).await?.or_not_found()?;
     let Data::Counter(last) = counter.data else { return Err(Error::internal("the counter is damaged")) };
     Ok(manifest(ctx, index).await?.1.applied < last)
 }
 
 /// The first batches whose rows are still there, in order.
-async fn waiting(ctx: &Ctx, index: &str, limit: usize) -> Result<Vec<Batch>> {
+async fn waiting(ctx: &Ctx, index: &Index, limit: usize) -> Result<Vec<Batch>> {
     let table = ctx.table::<Record>();
-    let rows = table.query(Record::partition(&index.to_string())).sort_key(SortKey::begins_with(BATCH_PREFIX)).limit(limit).await?;
+    let rows = table.query(Record::partition(&index.name)).sort_key(SortKey::begins_with(&index.item(BATCH_PREFIX))).limit(limit).await?;
     Ok(rows.items.iter().filter_map(|r| if let Data::Batch(b) = &r.data { Some(b.clone()) } else { None }).collect())
 }
 
 /// Indexes the next waiting batches. `false` if there are none.
-async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
+async fn index_once(ctx: &Ctx, index: &Index) -> Result<bool> {
     let table = ctx.table::<Record>();
     step("index: started").await?;
     let (doc, mut m) = manifest(ctx, index).await?;
@@ -280,7 +288,7 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
     }
     step("index: manifest replaced").await?;
     if upkeep::choose(&m).is_some() {
-        ctx.send(MergeSegments { index: index.into() }).await?;
+        ctx.send(MergeSegments { index: index.clone() }).await?;
     }
     meaning::queue(ctx, index, shares).await?;
     clean_up(ctx, index, &m, &run).await?;
@@ -296,7 +304,7 @@ struct Older {
 }
 
 /// Finds the current versions of the documents that `changes` mentions.
-async fn find_older(ctx: &Ctx, index: &str, m: &Manifest, changes: &BTreeMap<String, Edit>) -> Result<Vec<Older>> {
+async fn find_older(ctx: &Ctx, index: &Index, m: &Manifest, changes: &BTreeMap<String, Edit>) -> Result<Vec<Older>> {
     let ids: Vec<&str> = changes.keys().map(String::as_str).collect();
     let versions = changes.values().any(|c| c.version.is_some() && !c.forced);
     // not all at once, because each needs the segment's dictionary in memory
@@ -316,7 +324,7 @@ async fn find_older(ctx: &Ctx, index: &str, m: &Manifest, changes: &BTreeMap<Str
 /// The documents of one segment with these `id`s that are still valid, if there are any.
 async fn find_in(
     ctx: &Ctx,
-    index: &str,
+    index: &Index,
     schema: &IndexSchema,
     s: &SegmentEntry,
     ids: &[&str],
@@ -345,7 +353,7 @@ async fn find_in(
 }
 
 /// Marks the older versions of changed documents as deleted, in a new file that `m` then refers to.
-async fn delete(ctx: &Ctx, index: &str, m: &mut Manifest, mut older: Vec<Older>, changes: &BTreeMap<String, Edit>) -> Result<()> {
+async fn delete(ctx: &Ctx, index: &Index, m: &mut Manifest, mut older: Vec<Older>, changes: &BTreeMap<String, Edit>) -> Result<()> {
     older.retain_mut(|o| {
         let before = o.deleted.count();
         o.documents.iter().filter(|(id, _)| changes.contains_key(id)).for_each(|(_, f)| o.deleted.insert(f.doc));
@@ -359,14 +367,14 @@ async fn delete(ctx: &Ctx, index: &str, m: &mut Manifest, mut older: Vec<Older>,
     Ok(())
 }
 
-async fn removed(ctx: &Ctx, index: &str, m: &Manifest) -> Result<Removed> {
+async fn removed(ctx: &Ctx, index: &Index, m: &Manifest) -> Result<Removed> {
     match m.removed {
         None => Ok(Removed::default()),
         Some(file) => Ok(serde_json::from_slice(&ctx.bucket::<Files>().get(removed_path(index, file)).await?.bytes)?),
     }
 }
 
-async fn fetch(ctx: &Ctx, index: &str, run: &[Batch]) -> Result<Vec<Bytes>> {
+async fn fetch(ctx: &Ctx, index: &Index, run: &[Batch]) -> Result<Vec<Bytes>> {
     let mut out = vec![];
     for b in run {
         out.push(ctx.bucket::<Files>().get(batch_path(index, b.file)).await?.bytes);
@@ -380,14 +388,14 @@ fn parse(files: &[Bytes]) -> Result<Vec<Changes>> {
 
 /// Removes batches that the manifest covers: the file first, so that a crash in between leaves the
 /// row to find it by. Files of batches that were set aside are kept.
-async fn clean_up(ctx: &Ctx, index: &str, m: &Manifest, finished: &[Batch]) -> Result<()> {
+async fn clean_up(ctx: &Ctx, index: &Index, m: &Manifest, finished: &[Batch]) -> Result<()> {
     for b in finished.iter().filter(|b| b.sequence <= m.applied) {
         if !m.set_aside.iter().any(|s| s.sequence == b.sequence) {
             ctx.bucket::<Files>().delete(batch_path(index, b.file)).await?;
         }
         step("clean up: file deleted").await?;
         let row = Record::new(index, ctx.now(), Data::Batch(b.clone()));
-        ctx.table::<Record>().delete(&Record::item(index, &row.item)).await?;
+        ctx.table::<Record>().delete(&Record::shared(&index.name, &row.item)).await?;
     }
     Ok(())
 }

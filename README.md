@@ -27,7 +27,10 @@ PUT  /indexes/notes            { "fields": { "title": { "type": "text", "boost":
 POST /indexes/notes/documents  { "put": [{ "id": "n1", "title": "Kestrels", "owner": "ada" }],
                                  "delete": ["n0"] }
 POST /indexes/notes/search     { "query": "kestrel*", "filter": { "owner": "ada" } }
+DELETE /indexes/notes
 ```
+
+Deleting an index is final. Its name can be used again at once, for example with other fields.
 
 Give documents a `version` that grows with each change, such as `{ "id": "n1", "version": 7, .. }`, if
 changes may arrive out of order: an older one is then ignored. Deletes can have one too:

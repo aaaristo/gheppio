@@ -37,16 +37,16 @@ fn share(h: &Hash) -> u8 {
     h[0] % SHARES
 }
 
-fn rows_at(p: &VectorPart, rows: std::ops::Range<u64>, index: &str) -> Part {
+fn rows_at(p: &VectorPart, rows: std::ops::Range<u64>, index: &Index) -> Part {
     (vectors_path(index, p.file), p.at + rows.start * ROW as u64, p.at + rows.end * ROW as u64)
 }
 
 /// The end of a part, which says which documents and texts it is for.
-fn tails_at(p: &VectorPart, index: &str) -> Part {
+fn tails_at(p: &VectorPart, index: &Index) -> Part {
     (vectors_path(index, p.file), p.at + p.count as u64 * ROW as u64, p.at + part_size(p.count))
 }
 
-fn whole(p: &VectorPart, index: &str) -> Part {
+fn whole(p: &VectorPart, index: &Index) -> Part {
     (vectors_path(index, p.file), p.at, p.at + part_size(p.count))
 }
 
@@ -67,7 +67,7 @@ impl NewVectors {
         (c.all > 0).then_some(VectorPart { file: self.file, at, count: c.all, cut: c.cut, failed: c.failed })
     }
 
-    async fn upload(self, ctx: &Ctx, index: &str) -> Result<()> {
+    async fn upload(self, ctx: &Ctx, index: &Index) -> Result<()> {
         if !self.bytes.is_empty() {
             ctx.bucket::<Files>().put(vectors_path(index, self.file), self.bytes).await?;
         }
@@ -75,7 +75,7 @@ impl NewVectors {
     }
 }
 
-async fn upload_texts(ctx: &Ctx, index: &str, count: usize, bytes: Vec<u8>) -> Result<Option<Texts>> {
+async fn upload_texts(ctx: &Ctx, index: &Index, count: usize, bytes: Vec<u8>) -> Result<Option<Texts>> {
     if count == 0 {
         return Ok(None);
     }
@@ -88,7 +88,7 @@ async fn upload_texts(ctx: &Ctx, index: &str, count: usize, bytes: Vec<u8>) -> R
 /// `older` says where the replaced documents are. Returns the shares that have work now.
 pub async fn attach_new(
     ctx: &Ctx,
-    index: &str,
+    index: &Index,
     meaning: &Meaning,
     documents: &[&Document],
     older: &BTreeMap<String, (SegmentEntry, u32)>,
@@ -145,7 +145,7 @@ pub fn size(s: &SegmentEntry) -> u64 {
 
 /// The vectors and waiting texts of a merged segment. `then` is what was deleted when its inputs were
 /// merged, which gives the documents their new numbers.
-pub async fn merge(ctx: &Ctx, index: &str, inputs: &[SegmentEntry], then: &[Deleted]) -> Result<(Option<Texts>, Vec<VectorPart>)> {
+pub async fn merge(ctx: &Ctx, index: &Index, inputs: &[SegmentEntry], then: &[Deleted]) -> Result<(Option<Texts>, Vec<VectorPart>)> {
     let mut first = 0;
     let mut all = vectors::Vectors::default();
     let mut texts: BTreeMap<u32, (Hash, Bytes)> = BTreeMap::new();
@@ -175,15 +175,15 @@ pub async fn merge(ctx: &Ctx, index: &str, inputs: &[SegmentEntry], then: &[Dele
 }
 
 /// Asks for vectors for these shares of the texts.
-pub async fn queue(ctx: &Ctx, index: &str, shares: impl IntoIterator<Item = u8>) -> Result<()> {
+pub async fn queue(ctx: &Ctx, index: &Index, shares: impl IntoIterator<Item = u8>) -> Result<()> {
     for share in shares {
-        ctx.send(EmbedTexts { index: index.into(), share, chain: ctx.ulid() }).await?;
+        ctx.send(EmbedTexts { index: index.clone(), share, chain: ctx.ulid() }).await?;
     }
     Ok(())
 }
 
 /// In case messages got lost: asks again for the model and for all vectors that are missing.
-pub async fn queue_all(ctx: &Ctx, index: &str) -> Result<()> {
+pub async fn queue_all(ctx: &Ctx, index: &Index) -> Result<()> {
     let (_, m) = manifest(ctx, index).await?;
     if m.segments.iter().any(|s| s.texts.is_some()) {
         embedder::request(ctx).await?;
@@ -194,7 +194,8 @@ pub async fn queue_all(ctx: &Ctx, index: &str) -> Result<()> {
 
 #[on_message]
 pub async fn embed_texts(ctx: Ctx, msg: EmbedTexts) -> Result<()> {
-    run(&ctx, msg).await
+    let index = msg.index.clone();
+    unless_deleted(&ctx, &index, run(&ctx, msg).await).await
 }
 
 /// One run: a few texts of one share. Then the next message of the chain goes on.
@@ -289,7 +290,7 @@ struct Work {
 }
 
 /// The next texts of a share that have no vector.
-async fn find_work(ctx: &Ctx, index: &str, m: &Manifest, of: u8) -> Result<Work> {
+async fn find_work(ctx: &Ctx, index: &Index, m: &Manifest, of: u8) -> Result<Work> {
     let mut work = Work { visited: vec![], texts: vec![] };
     let mut seen = BTreeSet::new();
     for s in &m.segments {
@@ -308,7 +309,7 @@ async fn find_work(ctx: &Ctx, index: &str, m: &Manifest, of: u8) -> Result<Work>
 }
 
 /// The texts of a segment whose documents still exist and have no vector, and the deleted documents.
-async fn waiting(ctx: &Ctx, index: &str, s: &SegmentEntry) -> Result<(Vec<Text>, Deleted)> {
+async fn waiting(ctx: &Ctx, index: &Index, s: &SegmentEntry) -> Result<(Vec<Text>, Deleted)> {
     let deleted = upkeep::deleted(ctx, index, s).await?;
     let Some(t) = &s.texts else { return Ok((vec![], deleted)) };
     let mut parts = vec![(texts_path(index, t.file), 0, t.count as u64 * TEXT_ENTRY as u64)];
@@ -322,7 +323,7 @@ async fn waiting(ctx: &Ctx, index: &str, s: &SegmentEntry) -> Result<(Vec<Text>,
 
 /// Adds vectors to the segments whose texts they are for. A merge may have moved the texts to another
 /// segment, so they are recognised by their hash.
-async fn attach(ctx: &Ctx, index: &str, visited: &[Ulid], made: &BTreeMap<Hash, Vector>) -> Result<()> {
+async fn attach(ctx: &Ctx, index: &Index, visited: &[Ulid], made: &BTreeMap<Hash, Vector>) -> Result<()> {
     for _ in 0..10 {
         let (doc, mut m) = manifest(ctx, index).await?;
         let moved = visited.iter().any(|id| !m.segments.iter().any(|s| s.id == *id));
@@ -375,7 +376,7 @@ pub struct Among {
 /// The nearest documents of each segment, best first. Equal scores are ordered by `id`.
 pub async fn nearest(
     ctx: &Ctx,
-    index: &str,
+    index: &Index,
     m: &Manifest,
     query: &vectors::Query,
     among: &[Among],

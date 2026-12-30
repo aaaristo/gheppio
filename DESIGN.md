@@ -388,7 +388,7 @@ large for a Worker. They aren't in the first version.
 |---|---|---|
 | A real deployment on each cloud | AWS works, the others were never tried | Local and AWS |
 | A portable limit for the time and computing of message handlers | Merges and embedding must know how long they have | Small merges, a few texts per run |
-| Running a function for several keys at the same time | Large indexes (section 17). On Cloudflare only Durable Objects do this | One function searches the whole index |
+| A fan-out: running a handler for many inputs at the same time | Large indexes (section 17). On Cloudflare only Durable Objects do this | One function searches the whole index |
 | Uploading a file in parts | Segments larger than memory | 16 MB cap |
 | Reading many ranges at once (`get_ranges`), if possible from a cache for files that never change | Cloudflare allows 6 storage requests at a time, so many small reads are slow there | Many `get_range` calls; about 120 MB per index on Cloudflare |
 | Building Tantivy's random-number dependencies for WebAssembly | `getrandom` and `uuid` need a compiler flag and a feature that only the final build can set | Checked by hand |
@@ -754,8 +754,8 @@ The second way is only better at adding documents. It becomes necessary when one
 - **What it costs in time:** two more trips between functions. The second may reach another copy, which has to read the blocks again.
 
 **Helpers remember.** Footers and the blocks used last stay in memory between requests, up to 32 MB per process (to measure). They can't
-be outdated, because files never change. A helper is called with a key, `{id}/{group}`, and Rondine tries to send the same key to the same memory.
-This also speeds up indexes with one group, if they are searched by a helper, too; whether that is worth the extra trip has to be measured.
+be outdated, because files never change. A helper finds them only by chance, because Rondine decides where it runs. If measurements show
+that it's worth it, Rondine could later get a hint to send the same group to the same memory.
 
 ### Adding documents
 
@@ -767,19 +767,19 @@ segments of different groups, and the result goes to the smallest one.
 
 ### What Rondine needs
 
-A portable way for an app to run a function of its own for several keys at the same time and wait for all answers:
+A **fan-out**: a portable way for an app to run one of its own handlers for many inputs at the same time and wait for all answers:
 
 ```rust
-#[helper]
-async fn search_group(ctx: Ctx, input: GroupSearch) -> Result<GroupHits> { .. }
-
-let answers: Vec<Result<GroupHits>> = ctx.run_all(search_group, vec![(key, input), ..]).await;
+let answers: Vec<Result<GroupHits>> = ctx.fan_out(search_group, inputs).concurrency(32).await;
 ```
 
-- **Each call gets its own computing time, and as far as possible its own memory and connections.** Calls with the same key
-  *usually* reach the same memory. An app may only use that as a cache.
-- On AWS it is a Lambda function that invokes itself, on Cloudflare a Durable Object per key, on Azure and Google Cloud a
-  private call to itself, and locally a task.
+- **Each piece gets its own computing time, and as far as possible its own memory and connections.** Rondine decides where it runs: on
+  AWS the Lambda function invokes itself, on Cloudflare Durable Objects with names from a fixed set do the work and store nothing, on Azure and
+  Google Cloud it is a private call to itself, and locally a task.
+- **`concurrency`** is how many pieces of one fan-out run at once. The others wait. Gheppio takes it from a setting of the deployment,
+  `GHEPPIO_FAN_OUT`, which is 32 by default.
+- **When the cloud refuses a piece** because too many functions run, Rondine waits briefly and tries it again until the time is up. That is
+  safe, because a refused piece never started. A piece that started and failed isn't repeated by Rondine.
 
 **Measured on Cloudflare (2026-12-30)** with a small Worker. Each part read 12 pieces of 256 KB from the bucket; median of 4 rounds:
 
@@ -806,8 +806,10 @@ It grows with the index, because every segment is asked. If a segment takes abou
 These use list prices of about $0.40 per million reads and leave out computing time. Splitting makes large searches fast, not cheap. What
 helpers remember makes them cheaper, and so would larger segments, once merging doesn't need them in memory.
 
-**Functions at once.** Accounts can have a low limit; ours on AWS is 10. A search in 1 GB would use 5 of them, so an account
-with large indexes needs a higher one. If the cloud refuses a helper, the search waits briefly, then answers `503`.
+**Functions at once.** AWS normally allows 1,000 per account and region, but new accounts often have less, such as 10. That covers everything:
+searches, indexing, merging and making vectors. AWS refuses more instead of letting them wait. With a low limit, Gheppio still works,
+because refused pieces are tried again, but searches in large indexes are slower. If the time runs out, the answer is `503`. Such
+an account should ask AWS for a higher limit or lower `GHEPPIO_FAN_OUT`. The README must say so.
 
 ### Where it ends
 
@@ -829,7 +831,7 @@ with large indexes needs a higher one. If the cloud refuses a helper, the search
 
 - **Same as one run.** Random documents, changes and queries, with 1 to 8 groups and segments assigned at random: same hits, same order and
   the same scores to the last digit, for `words`, `meaning` and `both`.
-- **Helpers that fail,** once and always, in each round. Never an answer with a group missing.
+- **Helpers that fail or are refused,** once and always, in each round. Never an answer with a group missing.
 - **Changes during a search:** indexing, merging, moving segments between groups, and deleting the index between the two rounds.
 - **Groups stay balanced** while an index grows and shrinks, and few segments move.
 - **On AWS and Cloudflare:** an index of 1 GB, cold and warm, one and ten searches at a time, while documents are added. Requests,

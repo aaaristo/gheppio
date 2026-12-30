@@ -340,7 +340,9 @@ input segments are all still listed. Documents deleted while it ran are looked u
 
 ### Deleting an index
 
-Status: works locally since 2026-12-30, not tried on a cloud.
+Status: works on AWS and Cloudflare since 2026-12-30. On both, an index of 100 MB was deleted while documents were added and
+searches ran, and created again at once with other fields. The call took 0.1 s on AWS and 0.7 s on Cloudflare, nothing of the
+old index was found in the new one, and all files of the old one were gone when checked a few minutes later.
 
 ```http
 DELETE /indexes/notes

@@ -53,8 +53,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --all-features --locked
 
-  # Cloudflare runs WebAssembly. Only the final build can choose the source of random numbers, so
-  # this job adds what a deployment would.
+  # Cloudflare runs WebAssembly.
   wasm:
     name: WebAssembly
     runs-on: ubuntu-latest
@@ -64,9 +63,4 @@ jobs:
         with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: |
-          cargo add -p gheppio getrandom@0.3 --features wasm_js
-          cargo add -p gheppio uuid@1 --features js
-          cargo check -p gheppio --target wasm32-unknown-unknown
-        env:
-          RUSTFLAGS: --cfg getrandom_backend="wasm_js"
+      - run: cargo check -p gheppio --target wasm32-unknown-unknown --locked

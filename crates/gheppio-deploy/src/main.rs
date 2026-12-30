@@ -2,8 +2,9 @@
 //!
 //! Accounts are yours, so they come from the environment and not from the source:
 //! `GHEPPIO_AWS_ACCOUNT=.. GHEPPIO_AWS_REGION=.. GHEPPIO_AWS_PROFILE=.. rondine preview aws`
+//! `GHEPPIO_CLOUDFLARE_ACCOUNT=.. rondine preview cloudflare`
 
-use rondine_deploy::{aws, local, prelude::*};
+use rondine_deploy::{aws, cloudflare, local, prelude::*};
 
 fn main() {
     rondine_deploy::run(gheppio::app(), environments(|name| std::env::var(name).ok()))
@@ -24,6 +25,9 @@ fn environments(var: impl Fn(&str) -> Option<String>) -> Environments {
         }
         all = all.env("aws", cloud(target));
     }
+    if let Some(account) = var("GHEPPIO_CLOUDFLARE_ACCOUNT") {
+        all = all.env("cloudflare", cloud(cloudflare::target("cloudflare").account(&account)));
+    }
     all
 }
 
@@ -41,6 +45,6 @@ mod tests {
             assert!(e.private || local, "`{}` is open to everyone", e.name);
             names.push(e.name.as_str());
         }
-        assert_eq!(names, ["dev", "aws"]);
+        assert_eq!(names, ["dev", "aws", "cloudflare"]);
     }
 }

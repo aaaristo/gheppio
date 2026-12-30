@@ -1323,7 +1323,7 @@ async fn texts_that_arrive_at_the_last_moment_are_seen() {
         })
         .await
         .unwrap();
-        rt.drain().await.unwrap();
+        settle(&rt).await; // the shares take turns
         assert_eq!(info(&rt).await.meaning.unwrap().waiting, 0, "share {share}");
     }
 }
@@ -1406,4 +1406,30 @@ async fn a_crash_while_merging_vectors_loses_none() {
         assert_eq!(names(&matching(&rt, "meaning", &text, json!({ "limit": 1 })).await), [id]);
     }
     assert_eq!(stored(&rt).await, listed(&current(&rt).await));
+}
+
+/// Messages that a cloud delivers together share the computing time of one run, so only one may use it.
+#[tokio::test]
+async fn one_share_at_a_time_in_a_process() {
+    let rt = runtime_with_meaning();
+    create_with_meaning(&rt).await;
+    add(&rt, &(0..20).map(|i| json!({ "id": format!("d{i}"), "title": format!("w{i}") })).collect::<Vec<_>>()).await;
+    index(&rt).await;
+    interrupt(embed(&rt, 0, rt.ctx().ulid()), "embed: try noted", async {
+        for share in 1..4 {
+            embed(&rt, share, rt.ctx().ulid()).await.unwrap();
+        }
+        assert_eq!(EMBEDDED.get(), 0);
+    })
+    .await
+    .unwrap();
+    let first = EMBEDDED.get();
+    assert!(first > 0 && first < 20, "{first}");
+
+    // a run that was killed keeps its turn only for a while
+    std::mem::forget(crate::embedder::turn(rt.ctx().ulid(), rt.now(), std::time::Duration::from_secs(300)).unwrap());
+    rt.drain().await.unwrap();
+    assert_eq!(EMBEDDED.get(), first);
+    settle(&rt).await;
+    assert_eq!((EMBEDDED.get(), info(&rt).await.meaning.unwrap().waiting), (20, 0));
 }

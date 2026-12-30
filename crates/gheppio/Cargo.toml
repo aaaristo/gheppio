@@ -20,6 +20,11 @@ sha2.workspace = true
 tantivy.workspace = true
 unicode-segmentation.workspace = true
 
+# Tantivy needs random numbers and unique names. In WebAssembly these crates must be told where to get them.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3.4", features = ["wasm_js"] }
+uuid = { version = "1", features = ["js"] }
+
 [dev-dependencies]
 rondine-local.workspace = true
 tokio.workspace = true

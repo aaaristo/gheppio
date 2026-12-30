@@ -1,7 +1,7 @@
 # Gheppio design
 
 Status: draft, 2026-12-29. Steps 0 to 2 of the plan and the version numbers of step 3 exist (section 14),
-tested locally and on AWS, and so is search by meaning (section 12). The sizes marked "to measure" are starting guesses.
+tested locally, on AWS and on Cloudflare, and so is search by meaning (section 12). The sizes marked "to measure" are starting guesses.
 
 ## 1. Summary
 
@@ -333,7 +333,7 @@ others only search. This needs copying between clouds, which Rondine doesn't hav
 
 ## 12. Search by meaning
 
-Status: works locally and on AWS since 2026-12-30 (section 14). Numbers marked "to measure" are starting guesses.
+Status: works locally, on AWS and on Cloudflare since 2026-12-30 (section 14). Numbers marked "to measure" are starting guesses.
 
 A text model turns each document into a **vector**, 384 numbers that stand for its meaning. Texts with a
 similar meaning have similar vectors, even without a word in common or in different languages. It is an
@@ -431,7 +431,9 @@ vectors. Others keep format 2.
    each run. Others leave it alone, so that nothing is embedded twice. Before giving the share up, a chain
    looks once more for texts that arrived at the last moment.
 3. A run embeds up to 2,500 tokens, about five long passages, and writes them to a `vectors` file. The limit is in
-   tokens because a Worker's clock stands still while it computes, and a run may use 30 seconds there.
+   tokens because a Worker's clock stands still while it computes, and a run may use 30 seconds there. Cloudflare
+   can deliver the messages of all four shares in one run, which then share those 30 seconds. So only one share at a
+   time works in a process; the other messages come back 5 seconds later, perhaps in another process.
 4. It replaces the manifest if it hasn't changed. Otherwise it reads it again and looks for its texts, by hash,
    in the segments that still wait. So a merge in between costs no work.
 5. When a segment has more than eight `vectors` files, they become one. When no text waits, `texts` is
@@ -573,7 +575,20 @@ Embedding took about 4 s per document with 512 MB of memory, of which it used 89
 small test `both` often ranked unrelated pages first, because they contain common words of the question such as "when" and "the".
 That needs a fair test with real questions.
 
-Still to measure on Cloudflare: memory, time per passage, and how long searches wait while the same Worker embeds.
+**Cloudflare (2026-12-30),** on the paid plan. The Worker is 1.75 MB compressed.
+
+| Index | Search | Where AWS took |
+|---|---|---|
+| 16 MB, 13,000 documents | 0.3 to 0.8 s, once 1.8 s | 0.1 to 0.25 s |
+| 100 MB, 79,000 documents | 0.8 to 7 s | 0.1 to 0.5 s |
+
+- **Memory is enough so far.** For more than three minutes, documents were added to an index of 100 to 147 MB while the
+  model made vectors and four searches ran at a time. All 834 searches got an answer, and no run was stopped. How close
+  that is to 128 MB is unknown, because Cloudflare doesn't report it.
+- **Computing time was too little at first.** All four shares ran in one run, which was stopped after 32 s and started again: 8 of 60
+  documents were done after about 15 minutes. With one share at a time, a run takes up to 15 s, and 60 documents take about 4 minutes.
+- A search by meaning in 60 documents took 0.5 to 0.9 s, with the same scores as on AWS.
+- **Indexing** 80,000 documents of 2 KB took 4.5 minutes. It fell behind the load, as on AWS, by up to 51 batches.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 

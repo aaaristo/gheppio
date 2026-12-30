@@ -25,6 +25,8 @@ const TRIES_TOGETHER: u32 = 3;
 const MAX_TRIES: u32 = 6;
 /// Tries that begin sooner after the last one aren't counted, as for batches.
 const TRY_SPACING: Duration = Duration::from_secs(30);
+/// When to try again if another share is worked on in this process.
+const TURN_SPACING: Duration = Duration::from_secs(5);
 /// How long a chain of messages has a share for itself after each run.
 const HOLD: Duration = Duration::from_secs(300);
 /// Bytes of vectors read at once, and how many such pieces at the same time.
@@ -214,6 +216,9 @@ pub(crate) async fn run(ctx: &Ctx, msg: EmbedTexts) -> Result<()> {
     if embedder::is_building() {
         return ctx.send_delayed(msg, Duration::from_secs(10)).await;
     }
+    let Some(_turn) = embedder::turn(msg.chain, ctx.now(), HOLD) else {
+        return ctx.send_delayed(msg, TURN_SPACING).await; // perhaps to another process, which works at the same time
+    };
     step("embed: started").await?;
 
     let work = find_work(ctx, index, &m, msg.share).await?;

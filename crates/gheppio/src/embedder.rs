@@ -92,6 +92,8 @@ struct Memory {
     loading: Option<Loading>,
     /// Segments being built. They need the memory more.
     building: usize,
+    /// Which chain of messages makes vectors here, and until when nobody else may.
+    embedding: Option<(Ulid, Timestamp)>,
 }
 
 struct Loading {
@@ -101,7 +103,7 @@ struct Loading {
 }
 
 #[cfg(not(test))]
-static MEMORY: Mutex<Memory> = Mutex::new(Memory { model: None, loading: None, building: 0 });
+static MEMORY: Mutex<Memory> = Mutex::new(Memory { model: None, loading: None, building: 0, embedding: None });
 #[cfg(test)]
 thread_local! {
     // one per test
@@ -129,6 +131,31 @@ pub fn building() -> Building {
 impl Drop for Building {
     fn drop(&mut self) {
         memory(|m| m.building -= 1);
+    }
+}
+
+/// Lets one run at a time make vectors in this process. A cloud can deliver several messages in one run, which
+/// then share its computing time: 30 seconds in a Worker, too little for more than one.
+pub struct Turn(Ulid);
+
+/// `None` if another chain has the turn. It ends by itself after `most`, because a run that is killed gives nothing back.
+pub fn turn(chain: Ulid, now: Timestamp, most: Duration) -> Option<Turn> {
+    memory(|m| {
+        if m.embedding.is_some_and(|(holder, until)| holder != chain && until > now) {
+            return None;
+        }
+        m.embedding = Some((chain, now + most));
+        Some(Turn(chain))
+    })
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        memory(|m| {
+            if m.embedding.is_some_and(|(holder, _)| holder == self.0) {
+                m.embedding = None;
+            }
+        })
     }
 }
 

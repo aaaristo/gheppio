@@ -8,7 +8,13 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- delete an index ([#13](https://github.com/aaaristo/gheppio/pull/13))
+- delete an index with `DELETE /indexes/{index}`. Its name can be used again at once
+  ([#13](https://github.com/aaaristo/gheppio/pull/13))
+
+### Changed
+
+- **indexes of earlier versions must be created again**, because files and rows are stored under other names. This version
+  can neither read nor delete them ([#13](https://github.com/aaaristo/gheppio/pull/13))
 
 ## [0.0.4](https://github.com/aaaristo/gheppio/compare/v0.0.3...v0.0.4) - 2026-12-30
 

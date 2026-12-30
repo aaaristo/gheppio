@@ -48,10 +48,10 @@ pub fn choose(m: &Manifest) -> Option<Vec<Ulid>> {
 
 #[on_message]
 pub async fn merge_segments(ctx: Ctx, msg: MergeSegments) -> Result<()> {
-    merge(&ctx, &msg.index).await
+    unless_deleted(&ctx, &msg.index, merge(&ctx, &msg.index).await).await
 }
 
-pub(crate) async fn merge(ctx: &Ctx, index: &str) -> Result<()> {
+pub(crate) async fn merge(ctx: &Ctx, index: &Index) -> Result<()> {
     let (_, m) = manifest(ctx, index).await?;
     let Some(chosen) = choose(&m) else { return Ok(()) };
     let entries: Vec<_> = m.segments.iter().filter(|s| chosen.contains(&s.id)).cloned().collect();
@@ -107,7 +107,7 @@ pub(crate) async fn merge(ctx: &Ctx, index: &str) -> Result<()> {
         if commit(ctx, index, doc, m).await? {
             step("merge: manifest replaced").await?;
             if more {
-                ctx.send(MergeSegments { index: index.into() }).await?;
+                ctx.send(MergeSegments { index: index.clone() }).await?;
             }
             return Ok(());
         }
@@ -120,7 +120,7 @@ pub(crate) fn drop_empty(m: &mut Manifest) {
     m.segments.retain(|s| s.deleted() < s.documents);
 }
 
-pub(crate) async fn deleted(ctx: &Ctx, index: &str, s: &SegmentEntry) -> Result<Deleted> {
+pub(crate) async fn deleted(ctx: &Ctx, index: &Index, s: &SegmentEntry) -> Result<Deleted> {
     match &s.deletes {
         None => Ok(Deleted::none(s.documents)),
         Some(d) => {
@@ -130,7 +130,7 @@ pub(crate) async fn deleted(ctx: &Ctx, index: &str, s: &SegmentEntry) -> Result<
     }
 }
 
-pub(crate) async fn upload(ctx: &Ctx, index: &str, s: engine::Segment) -> Result<SegmentEntry> {
+pub(crate) async fn upload(ctx: &Ctx, index: &Index, s: engine::Segment) -> Result<SegmentEntry> {
     let id = ctx.ulid();
     let entry =
         SegmentEntry { id, size: s.bytes.len() as u64, footer: s.footer as u64, documents: s.documents, deletes: None, texts: None, vectors: vec![] };
@@ -139,7 +139,7 @@ pub(crate) async fn upload(ctx: &Ctx, index: &str, s: engine::Segment) -> Result
 }
 
 /// Stores the deleted documents of several segments in one file.
-pub(crate) async fn upload_deletes(ctx: &Ctx, index: &str, segments: &[&Deleted]) -> Result<Vec<Deletes>> {
+pub(crate) async fn upload_deletes(ctx: &Ctx, index: &Index, segments: &[&Deleted]) -> Result<Vec<Deletes>> {
     let file = ctx.ulid();
     let mut bytes = vec![];
     let mut out = vec![];
@@ -158,29 +158,91 @@ pub(crate) async fn upload_deletes(ctx: &Ctx, index: &str, segments: &[&Deleted]
 pub async fn clean_all(ctx: Ctx, _tick: Tick) -> Result<()> {
     let mut all = ctx.table::<Record>().query(Record::by_kind(&MANIFEST.to_string())).stream();
     while let Some(r) = all.try_next().await? {
-        ctx.send(CleanUp { index: r.index.clone() }).await?;
+        let Data::Manifest(m) = &r.data else { continue };
+        ctx.send(CleanUp { index: Index { name: r.index.clone(), id: m.id } }).await?;
+    }
+    // what a run uploaded while its index was being deleted, and in case the first message got lost
+    let mut deleted = ctx.table::<Record>().query(Record::by_kind(&DELETED.to_string())).stream();
+    while let Some(r) = deleted.try_next().await? {
+        if let Some(index) = r.owner() {
+            ctx.send(RemoveIndex { index }).await?;
+        }
     }
     Ok(())
 }
 
 #[on_message]
 pub async fn clean_index(ctx: Ctx, msg: CleanUp) -> Result<()> {
-    clean(&ctx, &msg.index).await?;
-    meaning::queue_all(&ctx, &msg.index).await?;
-    // in case the message that asks for a merge got lost
-    ctx.send(MergeSegments { index: msg.index }).await
+    let done = async {
+        clean(&ctx, &msg.index).await?;
+        meaning::queue_all(&ctx, &msg.index).await?;
+        // in case the message that asks for a merge got lost
+        ctx.send(MergeSegments { index: msg.index.clone() }).await
+    };
+    unless_deleted(&ctx, &msg.index, done.await).await
 }
 
-pub(crate) async fn clean(ctx: &Ctx, index: &str) -> Result<()> {
+/// Files, and rows, of a deleted index that one run removes, and how many at the same time.
+const REMOVED_AT_ONCE: usize = if cfg!(test) { 3 } else { 500 };
+const PARALLEL_REMOVALS: usize = 16;
+
+#[on_message]
+pub async fn remove_index(ctx: Ctx, msg: RemoveIndex) -> Result<()> {
+    remove(&ctx, msg).await
+}
+
+/// Removes some of what is stored of a deleted index, and asks for another run if there is more.
+pub(crate) async fn remove(ctx: &Ctx, msg: RemoveIndex) -> Result<()> {
+    let index = &msg.index;
     let (table, bucket) = (ctx.table::<Record>(), ctx.bucket::<Files>());
-    let partition = || Record::partition(&index.to_string());
+    let deleted_key = Record::shared(&index.name, &format!("{DELETED_PREFIX}{}", index.id));
+    let Some(deleted) = table.get(&deleted_key).await? else { return Ok(()) };
+
+    let page = bucket.list(&format!("{}/", index.folder()), None).await?;
+    let files: Vec<_> = page.items.into_iter().map(|b| b.key).take(REMOVED_AT_ONCE).collect();
+    let more_files = !files.is_empty();
+    let mut removals = futures::stream::iter(files.into_iter().map(|path| bucket.delete(path))).buffer_unordered(PARALLEL_REMOVALS);
+    while removals.try_next().await?.is_some() {
+        step("remove: file deleted").await?;
+    }
+    if more_files {
+        return ctx.send(msg).await; // until none is left
+    }
+
+    let rows = table.query(Record::partition(&index.name)).sort_key(SortKey::begins_with(&index.item(""))).limit(REMOVED_AT_ONCE).await?;
+    let more_rows = !rows.items.is_empty();
+    let keys: Vec<_> = rows.items.iter().map(|r| Record::shared(&index.name, &r.item)).collect();
+    let table = &table;
+    let mut removals =
+        std::pin::pin!(futures::stream::iter(keys).map(|key| async move { table.delete(&key).await }).buffer_unordered(PARALLEL_REMOVALS));
+    while removals.try_next().await?.is_some() {
+        step("remove: row deleted").await?;
+    }
+    if more_rows {
+        return ctx.send(msg).await;
+    }
+
+    // Work that ran during the deletion may still store something. None takes an hour.
+    if deleted.created_at < ctx.now() - 1.hours() {
+        if let Data::Deleted(DeletedIndex { call: Some(call), .. }) = &deleted.data {
+            table.delete(&Record::shared(&index.name, &format!("{DELETED_BY_PREFIX}{call}"))).await?;
+            step("remove: call forgotten").await?;
+        }
+        table.delete(&deleted_key).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn clean(ctx: &Ctx, index: &Index) -> Result<()> {
+    let (table, bucket) = (ctx.table::<Record>(), ctx.bucket::<Files>());
+    let partition = || Record::partition(&index.name);
     let old = ctx.now() - 1.hours();
 
     // Listed before reading what is in use, so that a file that comes into use meanwhile is kept.
     let mut candidates = vec![];
     let mut cursor = None;
     loop {
-        let page = bucket.list(&format!("{index}/"), cursor).await?;
+        let page = bucket.list(&format!("{}/", index.folder()), cursor).await?;
         candidates.extend(page.items.into_iter().map(|b| b.key).filter(|key| {
             let id = key.rsplit('/').next().and_then(|id| id.parse::<Ulid>().ok());
             id.is_some_and(|id| (id.timestamp_ms() as i64) < old.as_millis())
@@ -196,7 +258,7 @@ pub(crate) async fn clean(ctx: &Ctx, index: &str) -> Result<()> {
     let mut used = BTreeSet::new();
     let (_, before) = manifest(ctx, index).await?;
     let (mut expired, mut calls) = (vec![], vec![]);
-    let mut rows = table.query(partition()).stream();
+    let mut rows = table.query(partition()).sort_key(SortKey::begins_with(&index.item(""))).stream();
     while let Some(r) = rows.try_next().await? {
         match &r.data {
             Data::Batch(b) => _ = used.insert(batch_path(index, b.file)),
@@ -214,7 +276,7 @@ pub(crate) async fn clean(ctx: &Ctx, index: &str) -> Result<()> {
 
     // calls are repeated within minutes, or not at all
     for r in calls {
-        table.delete(&Record::item(index, &r)).await?;
+        table.delete(&Record::shared(&index.name, &r)).await?;
     }
     // the files first, so that a crash in between leaves the row to find them by
     for r in &expired {
@@ -223,7 +285,7 @@ pub(crate) async fn clean(ctx: &Ctx, index: &str) -> Result<()> {
             bucket.delete(path.clone()).await?;
         }
         step("clean up: retired files deleted").await?;
-        table.delete(&Record::item(index, &r.item)).await?;
+        table.delete(&Record::shared(&index.name, &r.item)).await?;
     }
     for path in candidates.into_iter().filter(|p| !used.contains(p)) {
         bucket.delete(path).await?;

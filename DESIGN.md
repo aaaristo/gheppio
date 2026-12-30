@@ -66,6 +66,9 @@ POST /indexes/notes/documents
 POST /indexes/notes/search
 { "query": "hover hunting", "filter": { "owner": "ada" }, "limit": 10, "at_least": 418 }
 → 200 { "sequence": 418, "hits": [{ "id": "n1", "score": 3.1, "title": "Kestrels" }] }
+
+DELETE /indexes/notes
+→ 204
 ```
 
 - `query` accepts words, `"phrases"`, `prefix*`, `-excluded` and `field:word`. Any text is a valid
@@ -93,17 +96,21 @@ it can be atomic.
 | Where | Key | Content |
 |---|---|---|
 | Table | `{index}` / `manifest` | Schema, segment list, `applied` (last indexed sequence), batches set aside, the `removed` file, format version |
-| Table | `{index}` / `counter` | Last sequence number given out |
-| Table | `{index}` / `batch#{sequence}` | Pointer to a batch file |
-| Table | `{index}` / `trial` | How often indexing the next batch was tried (section 5) |
-| Table | `{index}` / `indexing` | Which handler indexes, and until when (section 5) |
-| Table | `{index}` / `embedding#{share}` | The same for making vectors (section 12) |
-| Table | `{index}` / `retired#{id}` | Files that one manifest replacement stopped listing (section 7) |
-| Table | `{index}` / `call#{id}` | Sequence number given to a call from another app, kept for an hour |
-| Bucket | `{index}/batches/{id}` | Documents waiting to be indexed |
-| Bucket | `{index}/segments/{id}` | One segment, never modified |
-| Bucket | `{index}/deletes/{id}` | Which documents of one or more segments are no longer valid |
-| Bucket | `{index}/removed/{id}` | Deletes that had a version, for a day (section 5) |
+| Table | `{index}` / `deleted#{id}`, `deleted-by#{call}` | An index that was deleted, and the call that did it (section 7) |
+| Table | `{index}` / `{id}/counter` | Last sequence number given out |
+| Table | `{index}` / `{id}/batch#{sequence}` | Pointer to a batch file |
+| Table | `{index}` / `{id}/trial` | How often indexing the next batch was tried (section 5) |
+| Table | `{index}` / `{id}/indexing` | Which handler indexes, and until when (section 5) |
+| Table | `{index}` / `{id}/embedding#{share}` | The same for making vectors (section 12) |
+| Table | `{index}` / `{id}/retired#{file}` | Files that one manifest replacement stopped listing (section 7) |
+| Table | `{index}` / `{id}/call#{call}` | Sequence number given to a call from another app, kept for an hour |
+| Bucket | `{index}/{id}/batches/{file}` | Documents waiting to be indexed |
+| Bucket | `{index}/{id}/segments/{file}` | One segment, never modified |
+| Bucket | `{index}/{id}/deletes/{file}` | Which documents of one or more segments are no longer valid |
+| Bucket | `{index}/{id}/removed/{file}` | Deletes that had a version, for a day (section 5) |
+
+`{id}` is what an index gets when it is created, so that two indexes with the same name share nothing but the manifest row
+(section 7).
 
 **The manifest is one document** because Rondine batches are limited to 25 operations and documents to
 400 KB. Replacing one document is always atomic, however many segments change, and a search needs
@@ -191,7 +198,8 @@ shards, each with its own partition.
 
 ### Limits
 
-Status: proposed 2026-12-30, not built. Both limits are checked while accepting, before anything is stored.
+Status: postponed 2026-12-30, not built. The numbers are open: 1 GB instead of 500 MB, with a warning from 400 MB, is
+probably better on AWS. Both limits would be checked while accepting, before anything is stored.
 
 **Too much is waiting.** An index accepts no more changes while 100 MB or 2,000 batches wait to be indexed (to
 measure). Indexing handled about 1 MB per second in the tests, so that is about two minutes of work.
@@ -332,7 +340,7 @@ input segments are all still listed. Documents deleted while it ran are looked u
 
 ### Deleting an index
 
-Status: proposed 2026-12-30, not built.
+Status: works locally since 2026-12-30, not tried on a cloud.
 
 ```http
 DELETE /indexes/notes
@@ -356,14 +364,14 @@ index back nor touch a new one with the same name. So each index gets an id of i
 that row exists, so a slow second request can't delete a new index by mistake.
 
 **In the background,** the change handler sees the row and queues a `delete-index` message. Its handler deletes the files in
-`{index}/{id}/` and then the rows `{id}/...`, up to 500 per run, then sends itself on.
+`{index}/{id}/` and then the rows `{id}/...`, up to 500 per run, then sends itself on until nothing is left.
 
 **An hour later,** the hourly clean-up looks once more, because a run that was busy during the deletion may have uploaded a file
 after that. No run lasts longer than 15 minutes. If nothing is left, it removes `deleted#{id}`. It also does the whole
 work if a message got lost.
 
-- **Repeated calls.** `deleted#{id}` stores the `rondine-call-id`. A repeat within that hour gets `204` again and deletes nothing,
-  even if a new index has the name. Without that header, deleting an index that doesn't exist answers `404`.
+- **Repeated calls.** The same table batch inserts `deleted-by#{call}` with the `rondine-call-id`, which goes away together with
+  `deleted#{id}`. A repeat until then gets `204` again and deletes nothing, even if a new index has the name. Without that header, deleting an index that doesn't exist answers `404`.
 - **Running searches** may find that a file is gone, and then answer `404`. Nobody waits for them, because whoever deletes an index
   wants its data gone.
 - **When the data is really gone:** usually within a minute, for large indexes a few minutes, and at most about two hours after
@@ -372,20 +380,10 @@ work if a message got lost.
 - **Every app that may call can delete every index** (section 9), and there is no way back. A way to recover would keep data
   that someone asked to delete.
 
-**This changes the layout,** so indexes get format 5 and existing ones must be created again. From format 5 on, a newer
-Gheppio can always delete an older index, because it only needs the id: this is how to get rid of one it can no longer read.
+**This changed the layout,** so all indexes have format 5 and older ones must be created again. Deleting ignores the
+format and needs only the id, so that a later Gheppio can get rid of an index it can no longer read.
 
 **Not planned:** emptying an index. Deleting it and creating it again does the same.
-
-### Tests for limits and deletion
-
-- **Crash everywhere:** stop deletion after every step, with and without a new index of the same name. In the end no
-  file or row of the old one is left, and the new one is complete.
-- **Races:** delete and create at random while documents are added, indexed, merged, embedded and searched. No document of
-  an old index may ever appear in a new one.
-- **Limits:** many requests at once never get past the waiting limit, nor push an index over its size limit. A full index refuses documents, accepts deletes, and
-  takes documents again afterwards.
-- **On AWS and Cloudflare:** the time to delete an index of 100 MB, and whether the limit on waiting changes hold under load.
 
 ## 8. Text processing
 
@@ -504,8 +502,8 @@ if these rules are kept, on every cloud alike:
 
 | Where | Key | Content |
 |---|---|---|
-| Bucket | `{index}/texts/{id}` | Texts of a segment that wait for vectors, by document number |
-| Bucket | `{index}/vectors/{id}` | Vectors for documents of one segment |
+| Bucket | `{index}/{id}/texts/{file}` | Texts of a segment that wait for vectors, by document number |
+| Bucket | `{index}/{id}/vectors/{file}` | Vectors for documents of one segment |
 | Bucket | `.models/{model}/{part}` | The model |
 
 A segment's entry in the manifest gets the ids and counts of its `texts` file and `vectors` files. Like all files
@@ -522,9 +520,6 @@ about 41 MB.
 | Older `version` | Dropped while indexing, before anything is embedded |
 | Replaced, same text | The old vector is copied. Indexing compares the hashes when it finds the old document |
 | Merge | Vectors and waiting texts are copied with their new document numbers. Nothing is embedded again |
-
-Indexes with `meaning` get format 3, so that an older Gheppio refuses them instead of losing their
-vectors. Others keep format 2.
 
 ### Making the vectors
 
@@ -584,6 +579,8 @@ other, which is slow on object storage. Files already list document numbers, so 
   ordinary in-memory Tantivy index.
 - **Crash everywhere.** Stop the indexer after every step and restart: no document lost or doubled.
 - **Races.** Two indexers and a merge at once, always ending in a valid manifest.
+- **Deletion.** Stopped after every step, with and without a new index of the same name, and at random while everything else
+  runs. No document of an old index may appear in a new one, and no file or row of it may stay.
 - **Same results everywhere.** One set of documents and queries runs on every target,
   allowing for the last digit of scores.
 - **Search by meaning.** Most tests use a fake model that makes vectors from words, and a few the real one. The nearest
@@ -627,7 +624,7 @@ replacing documents in large indexes, on each cloud.
 
 **Step 3:** version numbers are done locally (2026-12-29). Random changes, late, repeated and without a
 version, must end like a simple model that applies them one by one. A request is limited to 1,000 changes.
-Still to do: refusing changes when too many wait, and a limit and warning for large indexes (section 5), and deleting an index (section 7).
+Still to do: refusing changes when too many wait, and a limit and warning for large indexes (section 5).
 
 **Step 4:** Gheppio ran on AWS (2026-12-29), with made-up documents of about 2 KB, a tenth of them replacements:
 

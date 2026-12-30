@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rondine::prelude::*;
 
 use crate::engine::{FieldType, Hit, IndexSchema, Match, Meaning, SearchRequest};
-use crate::model::{format, lost_race, manifest, Batch, Changes, Data, Manifest, Record, COUNTER};
-use crate::{embedder, indexing, searching};
+use crate::model::*;
+use crate::{embedder, indexing, searching, step};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,20 +77,21 @@ pub async fn create_index(ctx: Ctx, Path(index): Path<String>, Json(req): Json<N
     let meaning = req.meaning.map(|n| Meaning { fields: n.fields, model: embedder::file().name.into() });
     let schema = IndexSchema { fields: req.fields, text_rules: crate::engine::TEXT_RULES, meaning };
     schema.check()?;
-    let new = Manifest { format: format(&schema), schema: schema.clone(), segments: vec![], applied: 0, set_aside: vec![], removed: None };
+    let new_index = Index { name: index.clone(), id: ctx.ulid() };
+    let new = Manifest { format: FORMAT, id: new_index.id, schema: schema.clone(), segments: vec![], applied: 0, set_aside: vec![], removed: None };
     let now = ctx.now();
     let created = ctx
         .table::<Record>()
         .batch(Record::partition(&index))
-        .insert(&Record::new(&index, now, Data::Manifest(new)))
-        .insert(&Record::new(&index, now, Data::Counter(0)))
+        .insert(&Record::new(&new_index, now, Data::Manifest(new)))
+        .insert(&Record::new(&new_index, now, Data::Counter(0)))
         .commit()
         .await;
     if let Err(e) = created {
         if !lost_race(&e) {
             return Err(e.into());
         }
-        if manifest(&ctx, &index).await?.1.schema != schema {
+        if find(&ctx, &index).await?.1.schema != schema {
             return Err(ApiError::conflict(format!("index `{index}` exists with other fields")));
         }
     }
@@ -107,8 +108,8 @@ pub async fn get_index(ctx: Ctx, Path(index): Path<String>) -> ApiResult<Json<In
 }
 
 async fn info(ctx: &Ctx, index: String) -> ApiResult<IndexInfo> {
-    let (_, m) = manifest(ctx, &index).await?;
-    let counter = ctx.table::<Record>().get(&Record::item(&index, COUNTER)).await?.or_not_found()?;
+    let (this, m) = find(ctx, &index).await?;
+    let counter = ctx.table::<Record>().get(&Record::item(&this, COUNTER)).await?.or_not_found()?;
     let Data::Counter(accepted) = counter.data else { return Err(ApiError::internal("the counter is damaged")) };
     let parts = || m.segments.iter().flat_map(|s| &s.vectors);
     let meaning = m.schema.meaning.as_ref().map(|n| MeaningInfo {
@@ -141,10 +142,63 @@ pub const MAX_CHANGES: usize = 1_000;
 /// Rondine sends this with calls between apps, the same for every attempt.
 const CALL_ID_HEADER: &str = "rondine-call-id";
 
+fn call_id(headers: &HeaderMap) -> ApiResult<Option<&str>> {
+    let call = headers.get(CALL_ID_HEADER).map(|v| v.to_str().unwrap_or_default());
+    if call.is_some_and(|id| id.is_empty() || id.len() > 200) {
+        return Err(ApiError::bad_request(format!("`{CALL_ID_HEADER}` must have 1 to 200 ASCII characters")));
+    }
+    Ok(call)
+}
+
+/// Deletes an index for good. Its name is free when this returns; its files are deleted in the background.
+#[endpoint(DELETE "/indexes/{index}")]
+pub async fn delete_index(ctx: Ctx, Path(name): Path<String>, headers: HeaderMap) -> ApiResult<StatusCode> {
+    let call = call_id(&headers)?;
+    let table = ctx.table::<Record>();
+    let mut deleting: Option<Index> = None;
+    for attempt in 0..10u32 {
+        // a repeated call must not delete a new index
+        if let Some(call) = call {
+            if table.get(&Record::shared(&name, &format!("{DELETED_BY_PREFIX}{call}"))).await?.is_some() {
+                return Ok(StatusCode::NO_CONTENT);
+            }
+        }
+        // In any format, to get rid of an index that this version can't read. Always the index that was there at first.
+        let index = match &deleting {
+            Some(index) if is_deleted(&ctx, index).await? => return Ok(StatusCode::NO_CONTENT),
+            Some(index) => index.clone(),
+            None => Index { name: name.clone(), id: row(&ctx, &name).await?.1.id },
+        };
+        step("delete: index read").await?;
+        let now = ctx.now();
+        // The first insert fails if this index was deleted already, and then nothing happens to a new one.
+        let mut batch = table
+            .batch(Record::partition(&name))
+            .insert(&Record::new(&index, now, Data::Deleted(DeletedIndex { id: index.id, call: call.map(Into::into) })))
+            .delete(&Record::shared(&name, MANIFEST))
+            .delete(&Record::item(&index, COUNTER));
+        if let Some(call) = call {
+            batch = batch.insert(&Record::deleted_by(&index, now, call));
+        }
+        match batch.commit().await {
+            Ok(_) => {
+                step("delete: index deleted").await?;
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            Err(e) if lost_race(&e) => {
+                deleting = Some(index);
+                ctx.sleep(std::time::Duration::from_millis(20 << attempt.min(5))).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::unavailable("the index is changing too often to delete it; try again").into())
+}
+
 /// Accepts documents to add, replace or delete. They are safe once this returns, and searchable soon after.
 #[endpoint(POST "/indexes/{index}/documents")]
 pub async fn add_documents(ctx: Ctx, Path(index): Path<String>, headers: HeaderMap, Json(req): Json<Changes>) -> ApiResult<(StatusCode, Json<Accepted>)> {
-    let (_, m) = manifest(&ctx, &index).await?;
+    let (index, m) = find(&ctx, &index).await?;
     if req.put.is_empty() && req.delete.is_empty() {
         return Err(ApiError::bad_request("`put` and `delete` are both empty"));
     }
@@ -162,18 +216,20 @@ pub async fn add_documents(ctx: Ctx, Path(index): Path<String>, headers: HeaderM
     for d in &req.put {
         d.check(&m.schema)?;
     }
-    let call = headers.get(CALL_ID_HEADER).map(|v| v.to_str().unwrap_or_default());
-    if call.is_some_and(|id| id.is_empty() || id.len() > 200) {
-        return Err(ApiError::bad_request(format!("`{CALL_ID_HEADER}` must have 1 to 200 ASCII characters")));
-    }
+    let call = call_id(&headers)?;
     let sequence = indexing::accept(&ctx, &index, &req, call).await?;
     Ok((StatusCode::ACCEPTED, Json(Accepted { sequence })))
 }
 
 #[endpoint(POST "/indexes/{index}/search")]
 pub async fn search(ctx: Ctx, Path(index): Path<String>, Json(req): Json<SearchRequest>) -> ApiResult<Json<SearchResponse>> {
-    let m = searching::version(&ctx, &index, req.at_least).await?;
-    let hits = searching::search(&ctx, &index, &m, &req).await?;
+    let (index, m) = searching::version(&ctx, &index, req.at_least).await?;
+    step("search: version read").await?;
+    let hits = match searching::search(&ctx, &index, &m, &req).await {
+        // its files disappear while the search reads them
+        Err(_) if is_deleted(&ctx, &index).await? => return Err(ApiError::not_found(format!("index `{index}` not found"))),
+        hits => hits?,
+    };
     let without_vector = (req.by != Match::Words).then(|| waiting(&m));
     Ok(Json(SearchResponse { sequence: m.applied, without_vector, hits }))
 }

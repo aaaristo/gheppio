@@ -28,13 +28,14 @@ use rondine::prelude::*;
 /// lets in your other apps.
 pub fn app() -> App {
     App::new("gheppio")
-        .endpoints(endpoints![api::create_index, api::get_index, api::add_documents, api::search])
+        .endpoints(endpoints![api::create_index, api::get_index, api::delete_index, api::add_documents, api::search])
         .tables(tables![model::Record])
         .bucket::<model::Files>()
         .on_change(indexing::record_changed)
         .on_message(indexing::index_batches)
         .on_message(upkeep::merge_segments)
         .on_message(upkeep::clean_index)
+        .on_message(upkeep::remove_index)
         .on_message(embedder::fetch_model)
         .on_message(meaning::embed_texts)
         .schedule(indexing::requeue_waiting)

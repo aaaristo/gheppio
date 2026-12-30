@@ -119,7 +119,12 @@ async fn send(rt: &LocalRuntime, req: Value) -> u64 {
 }
 
 async fn current(rt: &LocalRuntime) -> Manifest {
-    manifest(rt.ctx(), "notes").await.unwrap().1
+    crate::model::find(rt.ctx(), "notes").await.unwrap().1
+}
+
+/// The index that has the name now.
+async fn notes(rt: &LocalRuntime) -> Index {
+    crate::model::find(rt.ctx(), "notes").await.unwrap().0
 }
 
 async fn stored(rt: &LocalRuntime) -> BTreeSet<String> {
@@ -130,7 +135,7 @@ async fn stored(rt: &LocalRuntime) -> BTreeSet<String> {
 
 /// Exactly the files that the manifest lists.
 fn listed(m: &Manifest) -> BTreeSet<String> {
-    m.files("notes")
+    m.files(&Index { name: "notes".into(), id: m.id })
 }
 
 /// Runs the hourly clean-up when everything unused is old enough.
@@ -145,7 +150,7 @@ async fn index(rt: &LocalRuntime) {
 }
 
 async fn index_as(rt: &LocalRuntime, chain: Ulid) -> Result<()> {
-    crate::indexing::run(rt.ctx(), IndexBatches { index: "notes".into(), chain }).await
+    crate::indexing::run(rt.ctx(), IndexBatches { index: notes(rt).await, chain }).await
 }
 
 async fn find(rt: &LocalRuntime, req: Value) -> Vec<Hit> {
@@ -422,7 +427,7 @@ async fn a_crash_after_any_step_loses_nothing() {
         assert_eq!(i.documents as usize, expected.len(), "{at}");
         assert_eq!(stored(&rt).await, listed(&current(&rt).await), "after a crash at step {n}, `{at}`");
         let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).await.unwrap();
-        let rows: Vec<_> = rows.items.iter().map(|r| r.item.as_str()).filter(|i| *i != TRIAL).collect();
+        let rows: Vec<_> = rows.items.iter().map(|r| r.item.rsplit('/').next().unwrap()).filter(|i| *i != TRIAL).collect();
         assert_eq!(rows, [COUNTER, MANIFEST], "{at}");
     }
     let all = ["accept: batch noted", "accept: file written", "clean up: abandoned file deleted", "clean up: file deleted", "clean up: retired files deleted",
@@ -440,9 +445,9 @@ async fn a_batch_that_always_fails_is_set_aside() {
     add(&rt, &docs(2)).await;
     add(&rt, &docs(3)).await;
     let bucket = rt.ctx().bucket::<Files>();
-    let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).sort_key(SortKey::begins_with(BATCH_PREFIX)).await.unwrap();
+    let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).sort_key(SortKey::begins_with(&notes(&rt).await.item(BATCH_PREFIX))).await.unwrap();
     let Data::Batch(second) = &rows.items[1].data else { panic!() };
-    let path = batch_path("notes", second.file);
+    let path = batch_path(&notes(&rt).await, second.file);
     bucket.put(path.clone(), "damaged").await.unwrap();
     settle(&rt).await;
 
@@ -520,10 +525,10 @@ async fn races_always_end_in_the_right_version() {
             let chain = rt.ctx().ulid();
             let run = |ctx: Ctx| async move {
                 let chain = if round % 2 == 0 { chain } else { ctx.ulid() };
-                crate::indexing::run(&ctx, IndexBatches { index: "notes".into(), chain }).await
+                crate::indexing::run(&ctx, IndexBatches { index: crate::model::find(&ctx, "notes").await?.0, chain }).await
             };
-            let merge = |ctx: Ctx| async move { crate::upkeep::merge(&ctx, "notes").await };
-            let clean = |ctx: Ctx| async move { crate::upkeep::clean(&ctx, "notes").await };
+            let merge = |ctx: Ctx| async move { crate::upkeep::merge(&ctx, &crate::model::find(&ctx, "notes").await?.0).await };
+            let clean = |ctx: Ctx| async move { crate::upkeep::clean(&ctx, &crate::model::find(&ctx, "notes").await?.0).await };
             let c = || rt.ctx().clone();
             let (_, a, b, d, e, f) = futures::join!(send(&rt, json!({ "put": docs, "delete": delete_list })), run(c()), merge(c()), run(c()), merge(c()), clean(c()));
             a.and(b).and(d).and(e).and(f).unwrap();
@@ -554,7 +559,7 @@ async fn deletes_during_a_merge_are_kept() {
     }
     CRASH.take();
     assert_eq!(info(&rt).await.segments, 4);
-    interrupt(crate::upkeep::merge(rt.ctx(), "notes"), "merge: segment uploaded", async {
+    interrupt(crate::upkeep::merge(rt.ctx(), &notes(&rt).await), "merge: segment uploaded", async {
         change(&rt, &[json!({ "id": "a1", "body": "swallow" })], &["b2"]).await;
         index(&rt).await;
     })
@@ -584,7 +589,7 @@ async fn an_old_version_stays_searchable_for_an_hour() {
     }
     assert!(listed(&old).is_disjoint(&listed(&current(&rt).await)));
     let request = serde_json::from_value(json!({ "query": "kestrel" })).unwrap();
-    let search = || async { crate::searching::search(rt.ctx(), "notes", &old, &request).await.map(|h| h.len()) };
+    let search = || async { crate::searching::search(rt.ctx(), &notes(&rt).await, &old, &request).await.map(|h| h.len()) };
 
     rt.advance(50.minutes());
     rt.tick("clean_all").await.unwrap();
@@ -609,12 +614,12 @@ async fn a_lost_race_does_not_count_as_a_try() {
     CRASH.take();
     add(&rt, &[json!({ "id": "last", "body": "kestrel" })]).await;
     interrupt(index(&rt), "index: segment uploaded", async {
-        crate::upkeep::merge(rt.ctx(), "notes").await.unwrap();
+        crate::upkeep::merge(rt.ctx(), &notes(&rt).await).await.unwrap();
         rt.advance(40.seconds());
     })
     .await;
     assert_eq!(ids(&rt, "kestrel").await.len(), 5);
-    let trial = rt.ctx().table::<Record>().get(&Record::item("notes", TRIAL)).await.unwrap().unwrap();
+    let trial = rt.ctx().table::<Record>().get(&Record::item(&notes(&rt).await, TRIAL)).await.unwrap().unwrap();
     assert!(matches!(trial.data, Data::Trial(Trial { sequence: 5, tries: 1, .. })), "{:?}", trial.data);
 }
 
@@ -624,7 +629,7 @@ async fn clean_up_keeps_files_that_are_about_to_be_used() {
     let rt = runtime();
     create(&rt).await;
     add(&rt, &[json!({ "id": "n1", "body": "kestrel" })]).await;
-    interrupt(index(&rt), "index: segment uploaded", async { crate::upkeep::clean(rt.ctx(), "notes").await.unwrap() }).await;
+    interrupt(index(&rt), "index: segment uploaded", async { crate::upkeep::clean(rt.ctx(), &notes(&rt).await).await.unwrap() }).await;
     assert_eq!(ids(&rt, "kestrel").await, ["n1"]);
 }
 
@@ -641,14 +646,14 @@ async fn merged_segments_stay_for_an_hour() {
     CRASH.take();
     let old = current(&rt).await;
     rt.advance(5.hours());
-    crate::upkeep::merge(rt.ctx(), "notes").await.unwrap();
+    crate::upkeep::merge(rt.ctx(), &notes(&rt).await).await.unwrap();
     assert_eq!((old.segments.len(), info(&rt).await.segments), (4, 1));
 
     rt.advance(50.minutes());
-    crate::upkeep::clean(rt.ctx(), "notes").await.unwrap();
+    crate::upkeep::clean(rt.ctx(), &notes(&rt).await).await.unwrap();
     assert!(stored(&rt).await.is_superset(&listed(&old)));
     rt.advance(20.minutes());
-    crate::upkeep::clean(rt.ctx(), "notes").await.unwrap();
+    crate::upkeep::clean(rt.ctx(), &notes(&rt).await).await.unwrap();
     assert_eq!(stored(&rt).await, listed(&current(&rt).await));
 }
 
@@ -675,7 +680,7 @@ async fn a_repeated_call_changes_nothing() {
     assert_eq!(send("", "x").await.status.as_u16(), 400);
 
     clean_up(&rt).await;
-    let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).sort_key(SortKey::begins_with(CALL_PREFIX)).await.unwrap();
+    let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).sort_key(SortKey::begins_with(&notes(&rt).await.item(CALL_PREFIX))).await.unwrap();
     assert!(rows.items.is_empty());
     assert_eq!(stored(&rt).await, listed(&current(&rt).await));
 }
@@ -822,11 +827,11 @@ async fn an_old_file_of_deletions_stays_for_an_hour() {
     let delete = |id: &str| json!({ "delete": [{ "id": id, "version": 1 }] });
     send(&rt, delete("a")).await;
     settle(&rt).await;
-    let old = removed_path("notes", current(&rt).await.removed.unwrap());
+    let old = removed_path(&notes(&rt).await, current(&rt).await.removed.unwrap());
     rt.advance(2.hours());
     send(&rt, delete("b")).await;
     rt.drain().await.unwrap();
-    crate::upkeep::clean(rt.ctx(), "notes").await.unwrap();
+    crate::upkeep::clean(rt.ctx(), &notes(&rt).await).await.unwrap();
     assert!(stored(&rt).await.contains(&old));
     clean_up(&rt).await;
     assert_eq!(stored(&rt).await, listed(&current(&rt).await));
@@ -1099,7 +1104,7 @@ async fn a_crash_loses_no_vector() {
         assert!(rt.dead_letters().unwrap().iter().all(|d| d.queue == "fetch-model"));
         assert_eq!(stored(&rt).await, listed(&current(&rt).await), "after a crash at step {n}, `{at}`");
         let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).await.unwrap();
-        let rows: Vec<_> = rows.items.iter().map(|r| r.item.as_str()).filter(|i| *i != TRIAL).collect();
+        let rows: Vec<_> = rows.items.iter().map(|r| r.item.rsplit('/').next().unwrap()).filter(|i| *i != TRIAL).collect();
         assert_eq!(rows, [COUNTER, MANIFEST], "{at}");
     }
     for step in ["embed: started", "embed: hold given up", "embed: try noted", "embed: vectors made", "embed: vectors uploaded", "embed: manifest replaced"] {
@@ -1122,16 +1127,16 @@ async fn races_lose_no_vector() {
             let docs: Vec<_> = put.iter().map(|(id, t)| json!({ "id": id, "title": t })).collect();
             let embed = |ctx: Ctx, share: u8| async move {
                 let chain = ctx.ulid();
-                crate::meaning::run(&ctx, EmbedTexts { index: "notes".into(), share, chain }).await
+                crate::meaning::run(&ctx, EmbedTexts { index: crate::model::find(&ctx, "notes").await?.0, share, chain }).await
             };
             // the same chain, so that both index at once, as when a hold ends too early
             let chain = rt.ctx().ulid();
             let run = |ctx: Ctx| async move {
                 let chain = if round % 2 == 0 { chain } else { ctx.ulid() };
-                crate::indexing::run(&ctx, IndexBatches { index: "notes".into(), chain }).await
+                crate::indexing::run(&ctx, IndexBatches { index: crate::model::find(&ctx, "notes").await?.0, chain }).await
             };
-            let merge = |ctx: Ctx| async move { crate::upkeep::merge(&ctx, "notes").await };
-            let clean = |ctx: Ctx| async move { crate::upkeep::clean(&ctx, "notes").await };
+            let merge = |ctx: Ctx| async move { crate::upkeep::merge(&ctx, &crate::model::find(&ctx, "notes").await?.0).await };
+            let clean = |ctx: Ctx| async move { crate::upkeep::clean(&ctx, &crate::model::find(&ctx, "notes").await?.0).await };
             let c = || rt.ctx().clone();
             let (_, a, b, d, e, f, g) = futures::join!(
                 send(&rt, json!({ "put": docs, "delete": delete })), run(c()), merge(c()), embed(c(), 0), embed(c(), (round % 4) as u8), clean(c()), run(c())
@@ -1148,9 +1153,9 @@ async fn races_lose_no_vector() {
             }
             // chains that were cut off above still hold their share
             for share in 0..4 {
-                rt.ctx().table::<Record>().delete(&Record::item("notes", &format!("{EMBEDDING_PREFIX}{share}"))).await.unwrap();
+                rt.ctx().table::<Record>().delete(&Record::item(&notes(&rt).await, &format!("{EMBEDDING_PREFIX}{share}"))).await.unwrap();
             }
-            crate::meaning::queue(rt.ctx(), "notes", 0..4).await.unwrap();
+            crate::meaning::queue(rt.ctx(), &notes(&rt).await, 0..4).await.unwrap();
         }
         let found = matching(&rt, "meaning", "x", json!({})).await;
         let found: BTreeMap<_, _> = found.iter().map(|h| (h.id.clone(), h.fields["title"].as_str().unwrap().to_string())).collect();
@@ -1281,8 +1286,8 @@ async fn real_model() {
     MODEL_FILE.set(None);
 }
 
-fn embed(rt: &LocalRuntime, share: u8, chain: Ulid) -> impl Future<Output = Result<()>> + '_ {
-    crate::meaning::run(rt.ctx(), EmbedTexts { index: "notes".into(), share, chain })
+async fn embed(rt: &LocalRuntime, share: u8, chain: Ulid) -> Result<()> {
+    crate::meaning::run(rt.ctx(), EmbedTexts { index: notes(rt).await, share, chain }).await
 }
 
 /// A merge while vectors are made moves the texts to another segment. The work isn't wasted.
@@ -1296,7 +1301,7 @@ async fn vectors_find_texts_that_a_merge_moved() {
         index(&rt).await;
     }
     CRASH.take();
-    interrupt(embed(&rt, 0, rt.ctx().ulid()), "embed: vectors made", async { crate::upkeep::merge(rt.ctx(), "notes").await.unwrap() }).await.unwrap();
+    interrupt(embed(&rt, 0, rt.ctx().ulid()), "embed: vectors made", async { crate::upkeep::merge(rt.ctx(), &notes(&rt).await).await.unwrap() }).await.unwrap();
     let made = EMBEDDED.get();
     let i = info(&rt).await;
     assert!(made > 0);
@@ -1315,7 +1320,7 @@ async fn texts_that_arrive_at_the_last_moment_are_seen() {
         let chain = rt.ctx().ulid();
         let now = rt.now();
         let hold = Embedding { holder: chain, until: now + 5.minutes(), first: "".into(), tries: 0, began: now };
-        rt.ctx().table::<Record>().put(&Record::embedding("notes", now, share, hold)).await.unwrap();
+        rt.ctx().table::<Record>().put(&Record::embedding(&notes(&rt).await, now, share, hold)).await.unwrap();
         interrupt(embed(&rt, share, chain), "embed: started", async {
             add(&rt, &(0..20).map(|i| json!({ "id": format!("d{i}"), "title": format!("w{i}") })).collect::<Vec<_>>()).await;
             rt.drain().await.unwrap();
@@ -1355,10 +1360,11 @@ async fn one_handler_indexes_at_a_time() {
 async fn a_batch_that_arrives_at_the_last_moment_is_seen() {
     let rt = runtime();
     create(&rt).await;
-    let hold = |holder, until| Record::new("notes", rt.now(), Data::Indexing(Indexing { holder, until }));
+    let this = notes(&rt).await;
+    let hold = |holder, until| Record::new(&this, rt.now(), Data::Indexing(Indexing { holder, until }));
     let chain = rt.ctx().ulid();
     interrupt(index_as(&rt, chain), "index: nothing waits", async {
-        assert!(rt.ctx().table::<Record>().get(&Record::item("notes", INDEXING)).await.unwrap().is_some());
+        assert!(rt.ctx().table::<Record>().get(&Record::item(&notes(&rt).await, INDEXING)).await.unwrap().is_some());
         add(&rt, &[json!({ "id": "n1", "body": "kestrel" })]).await;
         rt.drain().await.unwrap();
         assert_eq!(info(&rt).await.applied, 0);
@@ -1394,10 +1400,10 @@ async fn a_crash_while_merging_vectors_loses_none() {
 
     CRASHED.take();
     CRASH.set(Some(Crash::At("merge: vectors uploaded")));
-    assert!(crate::upkeep::merge(rt.ctx(), "notes").await.is_err());
+    assert!(crate::upkeep::merge(rt.ctx(), &notes(&rt).await).await.is_err());
     assert_eq!(CRASHED.take(), ["merge: vectors uploaded"]);
     CRASH.take();
-    crate::upkeep::merge(rt.ctx(), "notes").await.unwrap();
+    crate::upkeep::merge(rt.ctx(), &notes(&rt).await).await.unwrap();
     clean_up(&rt).await;
     let i = info(&rt).await;
     assert_eq!((i.segments, i.meaning.unwrap().waiting, EMBEDDED.get()), (1, 0, 16), "nothing is embedded again");
@@ -1432,4 +1438,284 @@ async fn one_share_at_a_time_in_a_process() {
     assert_eq!(EMBEDDED.get(), first);
     settle(&rt).await;
     assert_eq!((EMBEDDED.get(), info(&rt).await.meaning.unwrap().waiting), (20, 0));
+}
+
+/// Deletes the index, as an app that repeats its call until it gets an answer. Returns whether it was there.
+async fn delete_index(rt: &LocalRuntime, call: &str) -> bool {
+    for _ in 0..5 {
+        let res = rt.call(RawRequest::delete("/indexes/notes").header("rondine-call-id", call)).await;
+        match res.status.as_u16() {
+            204 => return true,
+            404 => return false,
+            status => assert!(status >= 500, "{status}"),
+        }
+    }
+    panic!("the index can't be deleted");
+}
+
+/// Nothing is stored but what the current index uses, if there is one.
+async fn only_the_current_index_is_left(rt: &LocalRuntime, exists: bool, when: &str) {
+    for _ in 0..3 {
+        clean_up(rt).await;
+    }
+    let files = if exists { listed(&current(rt).await) } else { BTreeSet::new() };
+    assert_eq!(stored(rt).await, files, "{when}");
+    let rows = rt.ctx().table::<Record>().query(Record::partition(&"notes".to_string())).limit(1000).await.unwrap();
+    let rows: Vec<_> = rows.items.iter().map(|r| r.item.clone()).filter(|i| !i.ends_with(TRIAL)).collect();
+    let expected = if exists { vec![notes(rt).await.item(COUNTER), MANIFEST.into()] } else { vec![] };
+    assert_eq!(rows, expected, "{when}");
+    assert!(rt.dead_letters().unwrap().iter().all(|d| d.queue == "fetch-model"), "{when}: {:?}", rt.dead_letters());
+}
+
+fn titles(names: impl IntoIterator<Item = String>) -> Vec<Value> {
+    names.into_iter().map(|n| json!({ "id": n, "title": format!("kestrel {n}") })).collect()
+}
+
+#[tokio::test]
+async fn a_deleted_index_is_gone_and_its_name_is_free() {
+    let rt = runtime();
+    call(&rt, RawRequest::delete("/indexes/notes"), 404).await;
+    create(&rt).await;
+    let old = notes(&rt).await;
+    add(&rt, &[json!({ "id": "n1", "title": "kestrel" })]).await;
+    rt.drain().await.unwrap();
+    add(&rt, &[json!({ "id": "n2", "title": "kestrel" })]).await;
+    call(&rt, RawRequest::delete("/indexes/notes"), 204).await;
+
+    let search = || RawRequest::post("/indexes/notes/search").json(&json!({ "query": "kestrel" }));
+    let documents = || RawRequest::post("/indexes/notes/documents").json(&json!({ "put": [{ "id": "n3" }] }));
+    for req in [RawRequest::get("/indexes/notes"), RawRequest::delete("/indexes/notes"), search(), documents()] {
+        call(&rt, req, 404).await;
+    }
+    // at once, with other fields
+    let fields = json!({ "fields": { "title": { "type": "keyword" } } });
+    call(&rt, RawRequest::put("/indexes/notes").json(&fields), 200).await;
+    add(&rt, &[json!({ "id": "n4", "title": "swallow" })]).await;
+    settle(&rt).await;
+    assert_eq!(ids(&rt, "").await, ["n4"]);
+    assert_eq!((info(&rt).await.accepted, info(&rt).await.documents), (1, 1));
+    assert_eq!(stored(&rt).await, listed(&current(&rt).await), "removed without waiting for the hourly clean-up");
+    only_the_current_index_is_left(&rt, true, "with a new index").await;
+    call(&rt, RawRequest::delete("/indexes/notes"), 204).await;
+    only_the_current_index_is_left(&rt, false, "without").await;
+
+    // messages that were delayed for days
+    for id in [old.id, rt.ctx().ulid()] {
+        let old = Index { id, ..old.clone() };
+        handle_batches(rt.ctx(), &old, rt.ctx().ulid()).await.unwrap();
+        handle_merge(rt.ctx(), &old).await.unwrap();
+        handle_texts(rt.ctx(), &old, 0, rt.ctx().ulid()).await.unwrap();
+        crate::upkeep::remove(rt.ctx(), RemoveIndex { index: old }).await.unwrap();
+    }
+    only_the_current_index_is_left(&rt, false, "after late messages").await;
+}
+
+#[tokio::test]
+async fn a_repeated_delete_spares_a_new_index() {
+    let rt = runtime();
+    create(&rt).await;
+    assert!(delete_index(&rt, "c1").await);
+    create(&rt).await;
+    add(&rt, &titles(["a".into()])).await;
+    assert!(delete_index(&rt, "c1").await);
+    settle(&rt).await;
+    assert_eq!(ids(&rt, "kestrel").await, ["a"]);
+    assert!(delete_index(&rt, "c2").await);
+    assert!(delete_index(&rt, "c1").await, "still remembered");
+    assert!(!delete_index(&rt, "c3").await);
+
+    // two requests that both saw the first index, and a new one before the second goes on
+    create(&rt).await;
+    let slow = rt.call(RawRequest::delete("/indexes/notes"));
+    let res = interrupt(slow, "delete: index read", async {
+        call(&rt, RawRequest::delete("/indexes/notes"), 204).await;
+        create(&rt).await;
+    })
+    .await;
+    assert_eq!(res.status.as_u16(), 204);
+    assert_eq!(info(&rt).await.documents, 0);
+}
+
+/// Stops the work after every step of a deletion, with and without a new index of the same name.
+#[tokio::test]
+async fn a_crash_while_deleting_leaves_nothing() {
+    let mut steps = BTreeSet::new();
+    for again in [false, true] {
+        for n in 0.. {
+            assert!(n < 200, "the steps don't end");
+            let rt = runtime_with_meaning();
+            create_with_meaning(&rt).await;
+            for b in 0..5 {
+                add(&rt, &titles((0..3).map(|i| format!("old{b}{i}")))).await;
+                if b < 4 {
+                    rt.drain().await.unwrap();
+                }
+            }
+            CRASHED.take();
+            CRASH.set(Some(Crash::After(n)));
+            assert!(delete_index(&rt, "c1").await);
+            if again {
+                create_with_meaning(&rt).await;
+            }
+            for _ in 0..4 {
+                rt.drain().await.unwrap();
+                rt.advance(61.seconds());
+            }
+            for _ in 0..3 {
+                rt.advance(2.hours());
+                let _ = rt.tick("clean_all").await;
+                settle(&rt).await;
+            }
+            let at = CRASHED.take().first().copied();
+            let ended = CRASH.take().is_some();
+            if again {
+                add(&rt, &titles(["new".into()])).await;
+                settle(&rt).await;
+                assert_eq!(names(&matching(&rt, "both", "kestrel", json!({})).await), ["new"], "{at:?}");
+            }
+            only_the_current_index_is_left(&rt, again, &format!("after a crash at step {n}, {at:?}")).await;
+            if ended {
+                break;
+            }
+            steps.extend(at);
+        }
+    }
+    for step in ["delete: index read", "delete: index deleted", "remove: file deleted", "remove: row deleted", "remove: call forgotten"] {
+        assert!(steps.contains(step), "never stopped at `{step}`");
+    }
+}
+
+// What the message handlers do.
+async fn handle_batches(ctx: &Ctx, index: &Index, chain: Ulid) -> Result<()> {
+    unless_deleted(ctx, index, crate::indexing::run(ctx, IndexBatches { index: index.clone(), chain }).await).await
+}
+
+async fn handle_merge(ctx: &Ctx, index: &Index) -> Result<()> {
+    unless_deleted(ctx, index, crate::upkeep::merge(ctx, index).await).await
+}
+
+async fn handle_texts(ctx: &Ctx, index: &Index, share: u8, chain: Ulid) -> Result<()> {
+    unless_deleted(ctx, index, crate::meaning::run(ctx, EmbedTexts { index: index.clone(), share, chain }).await).await
+}
+
+/// Work that began before the deletion ends after it, when a new index has the name.
+#[tokio::test]
+async fn work_for_a_deleted_index_does_not_reach_a_new_one() {
+    let indexing = ["index: started", "index: try noted", "index: segment built", "index: deletes uploaded", "index: segment uploaded", "index: manifest replaced"];
+    let merging = ["merge: segment built", "merge: segment uploaded", "merge: vectors uploaded", "merge: manifest replaced"];
+    let embedding = ["embed: started", "embed: try noted", "embed: vectors made", "embed: vectors uploaded", "embed: manifest replaced"];
+    let steps = indexing.iter().chain(&merging).chain(&embedding).chain(&["accept: file written", "accept: batch noted", "search: version read"]);
+    for (n, at) in steps.enumerate() {
+        for removed_first in [false, true] {
+            let rt = runtime_with_meaning();
+            create_with_meaning(&rt).await;
+            CRASH.set(Some(Crash::At("merge: segment built")));
+            for b in 0..4 {
+                add(&rt, &titles((0..3).map(|i| format!("old{b}{i}")))).await;
+                index(&rt).await;
+            }
+            CRASH.take();
+            add(&rt, &titles(["old00".into(), "late".into()])).await;
+            let old = notes(&rt).await;
+            let (ctx, chain) = (rt.ctx().clone(), rt.ctx().ulid());
+            let work = async {
+                match n {
+                    0..6 => handle_batches(&ctx, &old, chain).await.unwrap(),
+                    6..10 => handle_merge(&ctx, &old).await.unwrap(),
+                    10..15 => {
+                        for share in 0..4 {
+                            handle_texts(&ctx, &old, share, chain).await.unwrap();
+                        }
+                    }
+                    15 | 16 => {
+                        let res = rt.call(RawRequest::post("/indexes/notes/documents").json(&json!({ "put": titles(["old".into()]) }))).await;
+                        assert_eq!(res.status.as_u16(), if n == 15 { 404 } else { 202 }, "{}", res.body_text());
+                    }
+                    _ => {
+                        let res = rt.call(RawRequest::post("/indexes/notes/search").json(&json!({ "query": "kestrel" }))).await;
+                        assert_eq!(res.status.as_u16(), if removed_first { 404 } else { 200 }, "{}", res.body_text());
+                        assert!(!removed_first || res.body_text().contains("index `notes` not found"), "{}", res.body_text());
+                    }
+                }
+            };
+            interrupt(work, at, async {
+                assert!(delete_index(&rt, "c1").await);
+                if removed_first {
+                    settle(&rt).await;
+                }
+                create_with_meaning(&rt).await;
+                add(&rt, &titles(["new".into()])).await;
+            })
+            .await;
+            settle(&rt).await;
+            for by in ["words", "meaning"] {
+                assert_eq!(names(&matching(&rt, by, "kestrel", json!({})).await), ["new"], "{by} after `{at}`");
+            }
+            only_the_current_index_is_left(&rt, true, at).await;
+        }
+    }
+}
+
+/// Deletes and creates an index at random while everything else goes on.
+#[tokio::test]
+async fn races_with_deletion_mix_no_indexes() {
+    let mut deletions = 0;
+    for seed in 0..12 {
+        let rt = LocalRuntime::builder(crate::app())
+            .manual_clock(Timestamp::from_millis(1_800_000_000_000))
+            .chaos(true)
+            .fetch_handler(|_| async { Err(Error::unavailable("no network")) })
+            .build()
+            .unwrap();
+        create_with_meaning(&rt).await;
+        let mut r = Random(seed);
+        TURNS.set(Some(Random(seed + 1000)));
+        let (mut sure, mut maybe) = (BTreeSet::new(), BTreeSet::new());
+        for round in 0..25 {
+            let new: Vec<_> = (0..1 + r.below(4)).map(|i| format!("d{round:02}{i}")).collect();
+            let old = notes(&rt).await;
+            let delete = r.below(4) == 0;
+            let chain = rt.ctx().ulid();
+            let send = async {
+                let res = rt.call(RawRequest::post("/indexes/notes/documents").json(&json!({ "put": titles(new.clone()) }))).await;
+                assert!([202, 404].contains(&res.status.as_u16()), "{}", res.body_text());
+                res.status.as_u16() == 202
+            };
+            let replace = async {
+                if delete {
+                    assert!(delete_index(&rt, &format!("c{round}")).await);
+                    create_with_meaning(&rt).await;
+                }
+            };
+            let work = async {
+                let ctx = rt.ctx();
+                let (a, b, d, e, f) = futures::join!(
+                    handle_batches(ctx, &old, chain),
+                    handle_merge(ctx, &old),
+                    handle_texts(ctx, &old, (round % 4) as u8, chain),
+                    async { unless_deleted(ctx, &old, crate::upkeep::clean(ctx, &old).await).await },
+                    crate::upkeep::remove(ctx, RemoveIndex { index: old.clone() }),
+                );
+                a.and(b).and(d).and(e).and(f).unwrap();
+            };
+            let (sent, _, _) = futures::join!(send, replace, work);
+            if delete {
+                deletions += 1;
+                sure.clear();
+                maybe = if sent { new.into_iter().collect() } else { BTreeSet::new() };
+            } else {
+                assert!(sent);
+                sure.extend(new);
+            }
+        }
+        TURNS.set(None);
+        settle(&rt).await;
+        let found: BTreeSet<_> = ids(&rt, "kestrel").await.into_iter().collect();
+        assert!(sure.is_subset(&found), "seed {seed}: lost {:?}", sure.difference(&found));
+        let foreign: Vec<_> = found.iter().filter(|f| !sure.contains(*f) && !maybe.contains(*f)).collect();
+        assert!(foreign.is_empty(), "seed {seed}: from a deleted index {foreign:?}");
+        only_the_current_index_is_left(&rt, true, &format!("seed {seed}")).await;
+        assert_eq!(info(&rt).await.meaning.unwrap().waiting, 0, "seed {seed}");
+    }
+    assert!(deletions > 40, "{deletions}");
 }

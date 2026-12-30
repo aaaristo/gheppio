@@ -216,8 +216,14 @@ measure). Indexing handled about 1 MB per second in the tests, so that is about 
 
 - The answer is `413`. A request with only deletes is always accepted, so an index that is full can shrink. Bytes of deleted
   documents don't count, although a merge removes them only later.
-- Documents that still wait aren't counted, so an index can end up larger by what was waiting, at most 100 MB.
-  Counting them exactly would mean indexing before answering.
+- What waits counts, too, with the size it was sent in, plus the new request itself. So a full queue can't push an index
+  over its limit. That size is an estimate: in the tests, 654 MB sent became an index of 401 MB. It is usually
+  too high, and replaced documents count twice until they are indexed. Only an index whose files are larger than what was sent, such
+  as one of very short documents, can end up slightly above the limit.
+- If only the waiting changes make it too large, the answer is `429` instead of `413`, because the documents may fit once
+  those are indexed.
+- The number of documents with `meaning` is counted the same way: `counter` and the manifest also keep the documents accepted
+  and applied.
 - The size is a setting of the deployment, `GHEPPIO_MAX_INDEX_MB`, because clouds differ in speed. Without it the limit is
   500 MB, and `gheppio-deploy` sets 150 for Cloudflare. The code still doesn't know which cloud it runs on.
 
@@ -377,7 +383,7 @@ Gheppio can always delete an older index, because it only needs the id: this is 
   file or row of the old one is left, and the new one is complete.
 - **Races:** delete and create at random while documents are added, indexed, merged, embedded and searched. No document of
   an old index may ever appear in a new one.
-- **Limits:** many requests at once never get past the waiting limit. A full index refuses documents, accepts deletes, and
+- **Limits:** many requests at once never get past the waiting limit, nor push an index over its size limit. A full index refuses documents, accepts deletes, and
   takes documents again afterwards.
 - **On AWS and Cloudflare:** the time to delete an index of 100 MB, and whether the limit on waiting changes hold under load.
 

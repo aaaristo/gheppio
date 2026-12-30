@@ -11,8 +11,9 @@ search library in Rust inspired by Apache Lucene, builds and searches the index.
 "GEP-pyo", with a hard G.
 
 **Status: early.** Create an index, add, replace and delete documents, and search them. It works locally and
-was tested on AWS, where searches took 0.1 to 0.4 s in an index of 100 MB, and 0.4 to 1.6 s in one of 400 MB. The other clouds haven't been
-tried yet.
+was tested on AWS, where searches took 0.1 to 0.4 s in an index of 100 MB, and 0.4 to 1.6 s in one of 400 MB. On
+Cloudflare they took 0.3 to 0.8 s in an index of 16 MB, but 0.8 to 7 s in one of 100 MB. Azure and Google Cloud
+haven't been tried yet.
 
 **Search by meaning** finds documents without a word in common with the query, in about 100 languages. The model
 runs inside Gheppio, so no other service sees your texts. On AWS, such a search took about 0.2 s in a small index.
@@ -54,7 +55,7 @@ let found: serde_json::Value =
 
 ## Deploying
 
-Tried on AWS only. In a clone of this repository, you need Docker and Rondine's command
+Tried on AWS and Cloudflare. In a clone of this repository, you need Docker and Rondine's command
 (`cargo install rondine-cli --locked`). Your account stays out of the source:
 
 ```sh
@@ -63,8 +64,8 @@ rondine preview aws   # shows what would be created, changes nothing
 rondine up aws        # asks, then creates it
 ```
 
-For Cloudflare, set `GHEPPIO_CLOUDFLARE_ACCOUNT` and use `cloudflare` instead of `aws`. The Worker builds, but it
-hasn't run there yet. It needs Cloudflare's paid plan and no Docker.
+For Cloudflare, set `GHEPPIO_CLOUDFLARE_ACCOUNT` and use `cloudflare` instead of `aws`. It needs Cloudflare's
+paid plan and no Docker.
 
 An app that calls Gheppio runs in the same account and region, and says where to find it in its own
 deploy crate: `Env::new().callee("gheppio", callee("aws", "aws"))`.

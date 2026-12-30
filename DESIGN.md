@@ -1,7 +1,7 @@
 # Gheppio design
 
 Status: draft, 2026-12-29. Steps 0 to 2 of the plan and the version numbers of step 3 exist (section 14),
-tested locally and on AWS. Search by meaning (section 12) works locally. The sizes marked "to measure" are starting guesses.
+tested locally and on AWS, and so is search by meaning (section 12). The sizes marked "to measure" are starting guesses.
 
 ## 1. Summary
 
@@ -96,6 +96,8 @@ it can be atomic.
 | Table | `{index}` / `counter` | Last sequence number given out |
 | Table | `{index}` / `batch#{sequence}` | Pointer to a batch file |
 | Table | `{index}` / `trial` | How often indexing the next batch was tried (section 5) |
+| Table | `{index}` / `indexing` | Which handler indexes, and until when (section 5) |
+| Table | `{index}` / `embedding#{share}` | The same for making vectors (section 12) |
 | Table | `{index}` / `retired#{id}` | Files that one manifest replacement stopped listing (section 7) |
 | Table | `{index}` / `call#{id}` | Sequence number given to a call from another app, kept for an hour |
 | Bucket | `{index}/batches/{id}` | Documents waiting to be indexed |
@@ -157,8 +159,15 @@ already been answered with `202` by then, so the caller isn't told.
 
 If two handlers work at once, one manifest replacement fails and that handler starts again. It leaves
 its file for clean-up instead of deleting it: after an unclear network error, a replacement that seems
-to have failed may have succeeded. The conditional replace makes this correct. A short lease on the index can be added to avoid
-wasted work, but nothing depends on it. A repeated message finds nothing after `applied` and stops.
+to have failed may have succeeded. The conditional replace makes this correct. A repeated message finds
+nothing after `applied` and stops.
+
+**One handler at a time.** Correct isn't cheap: on AWS, about seven handlers did the same work under a steady load
+(section 14). So a handler first takes the row `indexing` for two minutes, and renews it as it goes. Others leave
+at once. A message that is delivered again has the same chain id and gets back in. Before it stops, the handler
+deletes the row and compares `counter` with `applied` once more, because the message of a batch that came at the last
+moment may have found the row. If a handler dies, its hold ends and the schedule below starts another. Nothing but
+the amount of work depends on the row.
 
 **A lost message must not strand a batch.** A schedule looks for indexes with old waiting batches and
 queues them again.
@@ -166,7 +175,7 @@ queues them again.
 **A batch that always fails must not stop the ones behind it.** Batches are checked when accepted, so
 this should only happen through a bug, a damaged file or too little memory. The number of tries is
 written before the work starts, so that runs killed halfway count too. Tries less than 30 seconds
-apart count once, because several handlers often start on the same batch. After three tries the batch is
+apart count once, because a message can be delivered several times in a row. After three tries the batch is
 indexed alone; after six it is set aside: indexing continues without it, its file is kept, and
 `GET /indexes/{index}` reports it. A bucket that can't be reached doesn't count as a try.
 
@@ -324,7 +333,7 @@ others only search. This needs copying between clouds, which Rondine doesn't hav
 
 ## 12. Search by meaning
 
-Status: works locally since 2026-12-29, not tried on a cloud. Numbers marked "to measure" are starting guesses.
+Status: works locally and on AWS since 2026-12-30 (section 14). Numbers marked "to measure" are starting guesses.
 
 A text model turns each document into a **vector**, 384 numbers that stand for its meaning. Texts with a
 similar meaning have similar vectors, even without a word in common or in different languages. It is an
@@ -522,18 +531,38 @@ Still to do: refusing changes when too many wait, and warning before an index ge
 | 100 MB, 63,000 documents | 250 to 640 ms | about 2 s |
 | 400 MB, 260,000 documents | refused | about 9 s, at most 18 s |
 
-No batch was set aside, and memory stayed at 112 MB or less. It showed two problems, both fixed since then, but
-not yet measured again on AWS:
+No batch was set aside, and memory stayed at 112 MB or less. It showed two problems, both fixed since then:
 
 - **The footers were 17% of the index**, because they held complete word dictionaries. At about 375 MB they alone
   exceeded the 64 MB a search may read. Now dictionaries are read in blocks: a search reads about 0.3 to 0.6 MB
   of a 10 MB segment instead of 2 MB or more, for one more round.
 - **14,000 `deletes` files for 290 batches**, one per batch and segment, were most of the cost. Now a batch writes one.
 
+Measured again with both fixed (2026-12-30, version 0.0.2), with a faster load:
+
+| Index | Search |
+|---|---|
+| 15 MB, 11,000 documents | 70 to 250 ms |
+| 100 MB, 83,000 documents | 140 to 440 ms |
+| 393 MB, 316,000 documents | 400 to 1,330 ms |
+
+The footers are now 0.1% of the index, and memory stayed at 119 MB or less. A phrase is the slowest search. The new
+problem was indexing: a batch of 1,000 documents takes 2 to 3 s in the full index when nothing else runs, but under the
+steady load runs took 20 to 30 s and once 73 s, because about seven handlers did the same work. They also used up the
+10 functions that the account may run at once, so AWS refused requests. Since then one handler indexes at a time
+(section 5), which is not yet measured on AWS.
+
 **Step 5:** Tantivy and the model fit together in Cloudflare's local runtime, and search by meaning works locally
 (2026-12-29, section 12). Its results equal an exact comparison, with a fake model and with the real one, and crashes
-and races lose no vector. Still to measure on Cloudflare and AWS: memory, time per passage, and how long searches
-wait while the same Worker embeds.
+and races lose no vector.
+
+On AWS (2026-12-30), 54 pages of about 230 words and 6 short texts were ready after 115 s, including the first download of the model.
+Embedding took about 4 s per document with 512 MB of memory, of which it used 89 MB. A search by meaning took about
+0.2 s. Searches by words were as fast as without embedding, since AWS runs them in other copies of the function. In this
+small test `both` often ranked unrelated pages first, because they contain common words of the question such as "when" and "the".
+That needs a fair test with real questions.
+
+Still to measure on Cloudflare: memory, time per passage, and how long searches wait while the same Worker embeds.
 
 **Step 0 decides the design.** If Tantivy can't run in a Worker, the choices are:
 

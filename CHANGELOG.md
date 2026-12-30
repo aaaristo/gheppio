@@ -8,7 +8,12 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- run on Cloudflare ([#11](https://github.com/aaaristo/gheppio/pull/11))
+- run on Cloudflare ([#11](https://github.com/aaaristo/gheppio/pull/11)). Searches in indexes of 100 MB are still slow
+  there, 0.8 to 7 s
+
+### Fixed
+
+- making vectors no longer exceeds the computing time of a Worker ([#11](https://github.com/aaaristo/gheppio/pull/11))
 
 ## [0.0.3](https://github.com/aaaristo/gheppio/compare/v0.0.2...v0.0.3) - 2026-12-30
 

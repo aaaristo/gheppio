@@ -189,6 +189,47 @@ long been about one sustained write per second to a single document (check the c
 clients should send documents in groups. If that's too slow, an index can later be split into
 shards, each with its own partition.
 
+### Limits
+
+Status: proposed 2026-12-30, not built. Both limits are checked while accepting, before anything is stored.
+
+**Too much is waiting.** An index accepts no more changes while 100 MB or 2,000 batches wait to be indexed (to
+measure). Indexing handled about 1 MB per second in the tests, so that is about two minutes of work.
+
+- The answer is `429` and says how much is waiting. The same request can be sent again later. Deletes are
+  refused, too, since they wait in the same line.
+- `counter` gets the total bytes ever accepted next to the last sequence, and the manifest the total bytes applied. The
+  difference is what waits. Accepting reads both rows already and replaces `counter` only if it hasn't changed, so the
+  limit costs no extra read and holds when many requests come at once.
+- `.send_later()` gives up after five attempts, on AWS after about 2.5 minutes. An app that loads a lot should
+  therefore wait for each answer.
+- Texts waiting for the model don't count. They can take hours, their documents are already found by words, and
+  `GET` reports them.
+
+**The index is too large.** An index takes no new or replaced documents above 500 MB, or 100,000 documents with `meaning`.
+
+| | Why |
+|---|---|
+| 500 MB | 401 MB is the most we tried, with searches of 0.4 to 1.6 s on AWS. The goal is still 1 GB, once it is measured |
+| 150 MB on Cloudflare | 147 MB is the most we tried there, and searches of 100 MB already took up to 7 s |
+| 100,000 vectors | A search reads all of them, 39 MB of the 64 MB it may read, and `both` also needs room for the words |
+
+- The answer is `413`. A request with only deletes is always accepted, so an index that is full can shrink. Bytes of deleted
+  documents don't count, although a merge removes them only later.
+- Documents that still wait aren't counted, so an index can end up larger by what was waiting, at most 100 MB.
+  Counting them exactly would mean indexing before answering.
+- The size is a setting of the deployment, `GHEPPIO_MAX_INDEX_MB`, because clouds differ in speed. Without it the limit is
+  500 MB, and `gheppio-deploy` sets 150 for Cloudflare. The code still doesn't know which cloud it runs on.
+
+**A warning comes first.** From 80% of either size limit, `GET /indexes/{index}` and the `202` answer to new documents
+have a `warning` in words, such as "the index has 412 of at most 500 MB". `GET` always shows the numbers:
+
+```http
+GET /indexes/notes
+→ 200 { .., "waiting": { "batches": 3, "bytes": 5100000 },
+        "limits": { "bytes": 500000000, "documents_with_meaning": 100000 } }
+```
+
 ### Large documents
 
 A document is held in memory while it is indexed and can't be split across segments, so its size must
@@ -282,6 +323,63 @@ input segments are all still listed. Documents deleted while it ran are looked u
   first, then reads the manifest, the rows and the manifest again, so a file that comes into use or
   moves from one to the other in between is kept. A
   waiting batch is never deleted, however long indexing has been stalled.
+
+### Deleting an index
+
+Status: proposed 2026-12-30, not built.
+
+```http
+DELETE /indexes/notes
+→ 204
+```
+
+The index is gone when this returns: searches answer `404`, and the name can be used again at once, for example with
+other fields. Its files and rows are deleted in the background.
+
+**The danger is work that is still running.** Indexing, merging and embedding can take minutes. They must neither bring the
+index back nor touch a new one with the same name. So each index gets an id of its own when it is created:
+
+- The manifest stores it. All other rows are named `{id}/...`, such as `{id}/batch#{sequence}`, and all files are in
+  `{index}/{id}/`. Messages carry it too. Two indexes with the same name therefore share nothing but the manifest row.
+- Work for the old index can't replace the manifest: that needs the version it read, which no longer exists. A message
+  that finds another id in the manifest, or no manifest, stops and counts as done, so it isn't tried again.
+- A batch for the old index can't be accepted: that needs the old `counter` row, which is gone. The request answers `404`,
+  even if a new index has taken the name, because its documents were checked against the old fields.
+
+**In the request,** one table batch deletes the manifest and the `counter`, and inserts a row `deleted#{id}`. The insert fails if
+that row exists, so a slow second request can't delete a new index by mistake.
+
+**In the background,** the change handler sees the row and queues a `delete-index` message. Its handler deletes the files in
+`{index}/{id}/` and then the rows `{id}/...`, up to 500 per run, then sends itself on.
+
+**An hour later,** the hourly clean-up looks once more, because a run that was busy during the deletion may have uploaded a file
+after that. No run lasts longer than 15 minutes. If nothing is left, it removes `deleted#{id}`. It also does the whole
+work if a message got lost.
+
+- **Repeated calls.** `deleted#{id}` stores the `rondine-call-id`. A repeat within that hour gets `204` again and deletes nothing,
+  even if a new index has the name. Without that header, deleting an index that doesn't exist answers `404`.
+- **Running searches** may find that a file is gone, and then answer `404`. Nobody waits for them, because whoever deletes an index
+  wants its data gone.
+- **When the data is really gone:** usually within a minute, for large indexes a few minutes, and at most about two hours after
+  a crash or lost message. The cloud's own backups, if switched on, keep it longer. Rondine keeps the names of
+  deleted rows for a week, without their content.
+- **Every app that may call can delete every index** (section 9), and there is no way back. A way to recover would keep data
+  that someone asked to delete.
+
+**This changes the layout,** so indexes get format 5 and existing ones must be created again. From format 5 on, a newer
+Gheppio can always delete an older index, because it only needs the id: this is how to get rid of one it can no longer read.
+
+**Not planned:** emptying an index. Deleting it and creating it again does the same.
+
+### Tests for limits and deletion
+
+- **Crash everywhere:** stop deletion after every step, with and without a new index of the same name. In the end no
+  file or row of the old one is left, and the new one is complete.
+- **Races:** delete and create at random while documents are added, indexed, merged, embedded and searched. No document of
+  an old index may ever appear in a new one.
+- **Limits:** many requests at once never get past the waiting limit. A full index refuses documents, accepts deletes, and
+  takes documents again afterwards.
+- **On AWS and Cloudflare:** the time to delete an index of 100 MB, and whether the limit on waiting changes hold under load.
 
 ## 8. Text processing
 
@@ -523,7 +621,7 @@ replacing documents in large indexes, on each cloud.
 
 **Step 3:** version numbers are done locally (2026-12-29). Random changes, late, repeated and without a
 version, must end like a simple model that applies them one by one. A request is limited to 1,000 changes.
-Still to do: refusing changes when too many wait, and warning before an index gets too large to search.
+Still to do: refusing changes when too many wait, and a limit and warning for large indexes (section 5), and deleting an index (section 7).
 
 **Step 4:** Gheppio ran on AWS (2026-12-29), with made-up documents of about 2 KB, a tenth of them replacements:
 

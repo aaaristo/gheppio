@@ -15,9 +15,9 @@ rust-version = "1.94.1"
 gheppio = { path = "crates/gheppio" }
 gheppio-embed = { path = "crates/gheppio-embed", version = "0.0.3" }
 futures = { version = "0.3", default-features = false, features = ["std"] }
-rondine = "0.0.8"
-rondine-deploy = "0.0.8"
-rondine-local = "0.0.8"
+rondine = "0.0.9"
+rondine-deploy = "0.0.9"
+rondine-local = "0.0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", default-features = false }

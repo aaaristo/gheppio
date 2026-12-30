@@ -63,6 +63,9 @@ rondine preview aws   # shows what would be created, changes nothing
 rondine up aws        # asks, then creates it
 ```
 
+For Cloudflare, set `GHEPPIO_CLOUDFLARE_ACCOUNT` and use `cloudflare` instead of `aws`. The Worker builds, but it
+hasn't run there yet. It needs Cloudflare's paid plan and no Docker.
+
 An app that calls Gheppio runs in the same account and region, and says where to find it in its own
 deploy crate: `Env::new().callee("gheppio", callee("aws", "aws"))`.
 

@@ -23,6 +23,9 @@ const MAX_TRIES: u32 = 6;
 /// Tries that begin sooner after the last one aren't counted. Several handlers often start on the
 /// same batch at once, which says nothing about the batch.
 const TRY_SPACING: Duration = Duration::from_secs(30);
+/// How long a chain of messages has the index for itself. Longer than a round takes, and short because
+/// nobody indexes for that long if the chain is lost.
+const HOLD: Duration = Duration::from_secs(120);
 /// Segments looked through at the same time for documents that are replaced.
 const PARALLEL_SEGMENTS: usize = 4;
 
@@ -79,7 +82,7 @@ async fn earlier(ctx: &Ctx, index: &str, call: Option<&str>) -> Result<Option<u6
 pub async fn record_changed(ctx: Ctx, change: Change<Record>) -> Result<()> {
     if let Change::Upsert(r) = change {
         if matches!(r.data, Data::Batch(_)) {
-            ctx.send(IndexBatches { index: r.index.clone() }).await?;
+            ctx.send(IndexBatches { index: r.index.clone(), chain: ctx.ulid() }).await?;
         }
     }
     Ok(())
@@ -93,7 +96,7 @@ pub async fn requeue_waiting(ctx: Ctx, _tick: Tick) -> Result<()> {
     let mut indexes = BTreeSet::new();
     while let Some(r) = waiting.try_next().await? {
         if indexes.insert(r.index.clone()) {
-            ctx.send(IndexBatches { index: r.index.clone() }).await?;
+            ctx.send(IndexBatches { index: r.index.clone(), chain: ctx.ulid() }).await?;
         }
     }
     Ok(())
@@ -107,11 +110,69 @@ pub async fn index_batches(ctx: Ctx, msg: IndexBatches) -> Result<()> {
 pub(crate) async fn run(ctx: &Ctx, msg: IndexBatches) -> Result<()> {
     // Each round either moves the index forward or finds that another handler did.
     for _ in 0..5 {
+        if !hold(ctx, &msg).await? {
+            return Ok(()); // the other chain looks once more after it gives up its hold
+        }
         if !index_once(ctx, &msg.index).await? {
-            return Ok(());
+            step("index: nothing waits").await?;
+            let table = ctx.table::<Record>();
+            table.delete(&Record::item(&msg.index, INDEXING)).await?;
+            step("index: hold given up").await?;
+            // A batch may have come after the last look, and its message may have found the hold.
+            if !behind(ctx, &msg.index).await? {
+                return Ok(());
+            }
         }
     }
     ctx.send(msg).await // more is waiting: continue with fresh time and memory
+}
+
+/// Takes the index for this chain of messages, or keeps it. `false` if another chain has it. If a chain is
+/// lost, the hold ends by itself and `requeue_waiting` starts another.
+async fn hold(ctx: &Ctx, msg: &IndexBatches) -> Result<bool> {
+    let table = ctx.table::<Record>();
+    for _ in 0..5 {
+        let now = ctx.now();
+        let new = Data::Indexing(Indexing { holder: msg.chain, until: now + HOLD });
+        let taken = match table.get(&Record::item(&msg.index, INDEXING)).await? {
+            None => table.insert(&Record::new(&msg.index, now, new)).await.map(|_| ()),
+            Some(mut doc) => {
+                if let Data::Indexing(i) = &doc.data {
+                    let mine = i.holder == msg.chain;
+                    if !mine && i.until > now {
+                        return Ok(false);
+                    }
+                    if mine && i.until > now + HOLD / 2 {
+                        return Ok(true);
+                    }
+                }
+                doc.data = new;
+                table.replace(&doc).await.map(|_| ())
+            }
+        };
+        match taken {
+            Ok(()) => return Ok(true),
+            // perhaps to our own write, after an unclear network error: look again
+            Err(e) if lost_race(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::unavailable("too many handlers want to index at once"))
+}
+
+/// Whether batches were accepted that the index doesn't include. Unlike a query, reading single rows
+/// is certain to see the latest writes.
+async fn behind(ctx: &Ctx, index: &str) -> Result<bool> {
+    let counter = ctx.table::<Record>().get(&Record::item(index, COUNTER)).await?.or_not_found()?;
+    let Data::Counter(last) = counter.data else { return Err(Error::internal("the counter is damaged")) };
+    Ok(manifest(ctx, index).await?.1.applied < last)
+}
+
+/// The first batches whose rows are still there, in order.
+async fn waiting(ctx: &Ctx, index: &str, limit: usize) -> Result<Vec<Batch>> {
+    let table = ctx.table::<Record>();
+    let rows = table.query(Record::partition(&index.to_string())).sort_key(SortKey::begins_with(BATCH_PREFIX)).limit(limit).await?;
+    Ok(rows.items.iter().filter_map(|r| if let Data::Batch(b) = &r.data { Some(b.clone()) } else { None }).collect())
 }
 
 /// Indexes the next waiting batches. `false` if there are none.
@@ -120,13 +181,7 @@ async fn index_once(ctx: &Ctx, index: &str) -> Result<bool> {
     step("index: started").await?;
     let (doc, mut m) = manifest(ctx, index).await?;
 
-    let rows = table
-        .query(Record::partition(&index.to_string()))
-        .sort_key(SortKey::begins_with(BATCH_PREFIX))
-        .limit(MAX_RUN_BATCHES)
-        .await?;
-    let batches: Vec<Batch> =
-        rows.items.iter().filter_map(|r| if let Data::Batch(b) = &r.data { Some(b.clone()) } else { None }).collect();
+    let batches = waiting(ctx, index, MAX_RUN_BATCHES).await?;
     let (finished, waiting): (Vec<_>, Vec<_>) = batches.into_iter().partition(|b| b.sequence <= m.applied);
     // left behind when a handler stopped after replacing the manifest
     clean_up(ctx, index, &m, &finished).await?;

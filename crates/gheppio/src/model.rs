@@ -37,6 +37,7 @@ pub enum Data {
     Counter(u64),
     Batch(Batch),
     Trial(Trial),
+    Indexing(Indexing),
     /// Files that searches on an older version may still need, by path.
     Retired(Vec<String>),
     Embedding(Embedding),
@@ -143,6 +144,14 @@ pub struct Trial {
     pub began: Timestamp,
 }
 
+/// Who is indexing the waiting batches. It only saves work: two at once are safe, but one of them works for nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Indexing {
+    /// Which chain of messages. Others leave the work to it until then.
+    pub holder: Ulid,
+    pub until: Timestamp,
+}
+
 /// Who is making vectors for one share of the texts, and how often it tried the same ones.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Embedding {
@@ -159,6 +168,7 @@ pub struct Embedding {
 pub const MANIFEST: &str = "manifest";
 pub const COUNTER: &str = "counter";
 pub const TRIAL: &str = "trial";
+pub const INDEXING: &str = "indexing";
 pub const BATCH_PREFIX: &str = "batch#";
 pub const RETIRED_PREFIX: &str = "retired#";
 pub const CALL_PREFIX: &str = "call#";
@@ -170,6 +180,7 @@ impl Record {
             Data::Manifest(_) => (MANIFEST.into(), MANIFEST),
             Data::Counter(_) => (COUNTER.into(), COUNTER),
             Data::Trial(_) => (TRIAL.into(), TRIAL),
+            Data::Indexing(_) => (INDEXING.into(), INDEXING),
             Data::Retired(_) => (RETIRED_PREFIX.into(), "retired"), // `retired` and `call` add the rest
             Data::Embedding(_) => (EMBEDDING_PREFIX.into(), "embedding"), // `embedding` adds the rest
             Data::Call(_) => (CALL_PREFIX.into(), "call"),
@@ -289,6 +300,8 @@ pub struct CleanUp {
 #[message(queue = "index-batches", max_attempts = 12)]
 pub struct IndexBatches {
     pub index: String,
+    /// The same in all messages of a chain, and when a message is delivered again.
+    pub chain: Ulid,
 }
 
 /// Fetch one part of the text model.

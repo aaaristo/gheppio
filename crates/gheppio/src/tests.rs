@@ -76,6 +76,11 @@ async fn interrupt<T>(work: impl Future<Output = T>, at: &'static str, other: im
     };
     REACHED.set(false);
     GO_ON.set(false);
+    let work = async {
+        let out = work.await;
+        assert!(REACHED.get(), "the work ended before `{at}`");
+        out
+    };
     futures::join!(WAIT_AT.scope(at, work), other).0
 }
 
@@ -136,7 +141,11 @@ async fn clean_up(rt: &LocalRuntime) {
 }
 
 async fn index(rt: &LocalRuntime) {
-    crate::indexing::run(rt.ctx(), IndexBatches { index: "notes".into() }).await.unwrap();
+    index_as(rt, rt.ctx().ulid()).await.unwrap();
+}
+
+async fn index_as(rt: &LocalRuntime, chain: Ulid) -> Result<()> {
+    crate::indexing::run(rt.ctx(), IndexBatches { index: "notes".into(), chain }).await
 }
 
 async fn find(rt: &LocalRuntime, req: Value) -> Vec<Hit> {
@@ -417,7 +426,7 @@ async fn a_crash_after_any_step_loses_nothing() {
         assert_eq!(rows, [COUNTER, MANIFEST], "{at}");
     }
     let all = ["accept: batch noted", "accept: file written", "clean up: abandoned file deleted", "clean up: file deleted", "clean up: retired files deleted",
-        "index: deletes uploaded", "index: manifest replaced", "index: segment built", "index: segment uploaded", "index: started",
+        "index: deletes uploaded", "index: hold given up", "index: manifest replaced", "index: nothing waits", "index: segment built", "index: segment uploaded", "index: started",
         "index: try noted", "merge: manifest replaced", "merge: segment built", "merge: segment uploaded"];
     assert_eq!(steps, BTreeSet::from(all));
 }
@@ -464,17 +473,20 @@ async fn a_lost_message_strands_nothing() {
     assert_eq!(find(&rt, json!({ "query": "kestrel", "at_least": n })).await.len(), 1);
 }
 
-/// Several messages for one index are normal, and must not make a healthy batch look bad.
+/// A message can be delivered many times in a row, which must not make a healthy batch look bad.
 #[tokio::test]
 async fn many_handlers_do_not_use_up_the_tries() {
     let rt = runtime();
     create(&rt).await;
     CRASH.set(Some(Crash::At("index: segment built")));
     add(&rt, &[json!({ "id": "n1", "body": "kestrel" })]).await;
+    let chain = rt.ctx().ulid();
     for _ in 0..20 {
-        assert!(crate::indexing::run(rt.ctx(), IndexBatches { index: "notes".into() }).await.is_err());
+        assert!(index_as(&rt, chain).await.is_err());
     }
     CRASH.take();
+    settle(&rt).await;
+    rt.tick("requeue_waiting").await.unwrap(); // `chain` was never a real message, so nothing repeats it
     settle(&rt).await;
     let i = info(&rt).await;
     assert_eq!((i.applied, i.set_aside, i.documents), (1, vec![], 1));
@@ -504,7 +516,12 @@ async fn races_always_end_in_the_right_version() {
                 docs.iter_mut().for_each(|d| d["version"] = json!(round));
                 delete_list = delete.iter().map(|id| json!({ "id": id, "version": round })).collect();
             }
-            let run = |ctx: Ctx| async move { crate::indexing::run(&ctx, IndexBatches { index: "notes".into() }).await };
+            // the same chain, so that both index at once, as when a hold ends too early
+            let chain = rt.ctx().ulid();
+            let run = |ctx: Ctx| async move {
+                let chain = if round % 2 == 0 { chain } else { ctx.ulid() };
+                crate::indexing::run(&ctx, IndexBatches { index: "notes".into(), chain }).await
+            };
             let merge = |ctx: Ctx| async move { crate::upkeep::merge(&ctx, "notes").await };
             let clean = |ctx: Ctx| async move { crate::upkeep::clean(&ctx, "notes").await };
             let c = || rt.ctx().clone();
@@ -1085,7 +1102,7 @@ async fn a_crash_loses_no_vector() {
         let rows: Vec<_> = rows.items.iter().map(|r| r.item.as_str()).filter(|i| *i != TRIAL).collect();
         assert_eq!(rows, [COUNTER, MANIFEST], "{at}");
     }
-    for step in ["embed: started", "embed: hold given up", "embed: try noted", "embed: vectors made", "embed: vectors uploaded", "embed: manifest replaced", "merge: vectors uploaded"] {
+    for step in ["embed: started", "embed: hold given up", "embed: try noted", "embed: vectors made", "embed: vectors uploaded", "embed: manifest replaced"] {
         assert!(steps.contains(step), "never stopped at `{step}`");
     }
 }
@@ -1107,7 +1124,12 @@ async fn races_lose_no_vector() {
                 let chain = ctx.ulid();
                 crate::meaning::run(&ctx, EmbedTexts { index: "notes".into(), share, chain }).await
             };
-            let run = |ctx: Ctx| async move { crate::indexing::run(&ctx, IndexBatches { index: "notes".into() }).await };
+            // the same chain, so that both index at once, as when a hold ends too early
+            let chain = rt.ctx().ulid();
+            let run = |ctx: Ctx| async move {
+                let chain = if round % 2 == 0 { chain } else { ctx.ulid() };
+                crate::indexing::run(&ctx, IndexBatches { index: "notes".into(), chain }).await
+            };
             let merge = |ctx: Ctx| async move { crate::upkeep::merge(&ctx, "notes").await };
             let clean = |ctx: Ctx| async move { crate::upkeep::clean(&ctx, "notes").await };
             let c = || rt.ctx().clone();
@@ -1304,4 +1326,84 @@ async fn texts_that_arrive_at_the_last_moment_are_seen() {
         rt.drain().await.unwrap();
         assert_eq!(info(&rt).await.meaning.unwrap().waiting, 0, "share {share}");
     }
+}
+
+/// While one handler indexes, the others leave at once and do none of its work.
+#[tokio::test]
+async fn one_handler_indexes_at_a_time() {
+    let rt = runtime();
+    create(&rt).await;
+    add(&rt, &[json!({ "id": "n1", "body": "kestrel" })]).await;
+    interrupt(index(&rt), "index: segment built", async {
+        let before = stored(&rt).await;
+        CRASH.set(Some(Crash::At("index: started")));
+        for _ in 0..5 {
+            index(&rt).await; // would fail if it began to work
+        }
+        CRASH.take();
+        assert_eq!((stored(&rt).await, info(&rt).await.applied), (before, 0));
+        // a batch that comes now is indexed by the first handler
+        add(&rt, &[json!({ "id": "n2", "body": "kestrel" })]).await;
+        index(&rt).await;
+    })
+    .await;
+    assert_eq!(ids(&rt, "kestrel").await, ["n1", "n2"]);
+}
+
+/// A message that finds the index taken does nothing, so the handler that has it must look once more.
+#[tokio::test]
+async fn a_batch_that_arrives_at_the_last_moment_is_seen() {
+    let rt = runtime();
+    create(&rt).await;
+    let hold = |holder, until| Record::new("notes", rt.now(), Data::Indexing(Indexing { holder, until }));
+    let chain = rt.ctx().ulid();
+    interrupt(index_as(&rt, chain), "index: nothing waits", async {
+        assert!(rt.ctx().table::<Record>().get(&Record::item("notes", INDEXING)).await.unwrap().is_some());
+        add(&rt, &[json!({ "id": "n1", "body": "kestrel" })]).await;
+        rt.drain().await.unwrap();
+        assert_eq!(info(&rt).await.applied, 0);
+    })
+    .await
+    .unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(ids(&rt, "kestrel").await, ["n1"]);
+
+    // a handler that died keeps the others away only until its hold ends
+    rt.ctx().table::<Record>().put(&hold(rt.ctx().ulid(), rt.now() + 2.minutes())).await.unwrap();
+    add(&rt, &[json!({ "id": "n2", "body": "kestrel" })]).await;
+    rt.drain().await.unwrap();
+    assert_eq!(info(&rt).await.applied, 1);
+    rt.advance(3.minutes());
+    rt.tick("requeue_waiting").await.unwrap();
+    rt.drain().await.unwrap();
+    assert_eq!(ids(&rt, "kestrel").await, ["n1", "n2"]);
+}
+
+/// `a_crash_loses_no_vector` only sometimes merges segments that have vectors already.
+#[tokio::test]
+async fn a_crash_while_merging_vectors_loses_none() {
+    let rt = runtime_with_meaning();
+    create_with_meaning(&rt).await;
+    CRASH.set(Some(Crash::At("merge: segment built")));
+    for b in 0..4 {
+        add(&rt, &(0..4).map(|i| json!({ "id": format!("d{b}{i}"), "title": format!("w{b}{i}") })).collect::<Vec<_>>()).await;
+        settle(&rt).await;
+    }
+    let i = info(&rt).await;
+    assert_eq!((i.segments, i.meaning.unwrap().waiting, EMBEDDED.get()), (4, 0, 16));
+
+    CRASHED.take();
+    CRASH.set(Some(Crash::At("merge: vectors uploaded")));
+    assert!(crate::upkeep::merge(rt.ctx(), "notes").await.is_err());
+    assert_eq!(CRASHED.take(), ["merge: vectors uploaded"]);
+    CRASH.take();
+    crate::upkeep::merge(rt.ctx(), "notes").await.unwrap();
+    clean_up(&rt).await;
+    let i = info(&rt).await;
+    assert_eq!((i.segments, i.meaning.unwrap().waiting, EMBEDDED.get()), (1, 0, 16), "nothing is embedded again");
+    for b in 0..4 {
+        let (id, text) = (format!("d{b}2"), format!("w{b}2"));
+        assert_eq!(names(&matching(&rt, "meaning", &text, json!({ "limit": 1 })).await), [id]);
+    }
+    assert_eq!(stored(&rt).await, listed(&current(&rt).await));
 }

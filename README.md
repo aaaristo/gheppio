@@ -11,7 +11,7 @@ search library in Rust inspired by Apache Lucene, builds and searches the index.
 "GEP-pyo", with a hard G.
 
 **Status: early.** Create an index, add, replace and delete documents, and search them. It works locally and
-was tested on AWS, where searches took 0.1 to 0.4 s in an index of 100 MB, and 0.4 to 1.3 s in one of 393 MB. The other clouds haven't been
+was tested on AWS, where searches took 0.1 to 0.4 s in an index of 100 MB, and 0.4 to 1.6 s in one of 400 MB. The other clouds haven't been
 tried yet.
 
 **Search by meaning** finds documents without a word in common with the query, in about 100 languages. The model

@@ -549,8 +549,19 @@ Measured again with both fixed (2026-12-30, version 0.0.2), with a faster load:
 The footers are now 0.1% of the index, and memory stayed at 119 MB or less. A phrase is the slowest search. The new
 problem was indexing: a batch of 1,000 documents takes 2 to 3 s in the full index when nothing else runs, but under the
 steady load runs took 20 to 30 s and once 73 s, because about seven handlers did the same work. They also used up the
-10 functions that the account may run at once, so AWS refused requests. Since then one handler indexes at a time
-(section 5), which is not yet measured on AWS.
+10 functions that the account may run at once, so AWS refused requests.
+
+Now one handler indexes at a time (section 5). The same load up to 401 MB, on the same day:
+
+| | Several at once | One at a time |
+|---|---|---|
+| Computing for indexing | 4,764 s | 524 s |
+| Requests that AWS refused | 319, then the test gave up at 354 MB | none |
+| Files stored at the end | 2,520 | 183 |
+
+Searches took 0.4 to 1.6 s at 401 MB. What limits indexing now is looking up every `id` in every segment (section 5):
+above 300 MB, about 8 batches of 1,000 documents took 15 s. The load was faster than that, so a batch waited up to
+about 2.5 minutes to become searchable. The filter planned in section 5 is the next step for large indexes.
 
 **Step 5:** Tantivy and the model fit together in Cloudflare's local runtime, and search by meaning works locally
 (2026-12-29, section 12). Its results equal an exact comparison, with a fake model and with the real one, and crashes

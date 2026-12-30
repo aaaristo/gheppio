@@ -33,7 +33,7 @@ collections, without running or paying for a search cluster.
 - Search-as-you-type speed. Object storage is too slow for a guaranteed few milliseconds.
 - Analytics and aggregations over large result sets
 - One index shared by several clouds (section 11)
-- Very large indexes. The first target is 1 GB of index files per index. AWS was
+- Very large indexes. The first target is 1 GB of index files per index, and section 17 is the plan for more. AWS was
   measured up to 400 MB (section 14). On Cloudflare we recommend at most about 120 MB for now, because cold
   searches of more are slow there.
 
@@ -193,13 +193,12 @@ dictionary, and a setting to skip this step for indexes that only ever add docum
 
 **Write rate.** Every accepted batch updates the same `counter` document. Firestore's guidance has
 long been about one sustained write per second to a single document (check the current figure), so
-clients should send documents in groups. If that's too slow, an index can later be split into
-shards, each with its own partition.
+clients should send documents in groups. If that's too slow, documents can later be divided by `id`, each share with
+its own partition (section 17).
 
 ### Limits
 
-Status: postponed 2026-12-30, not built. The numbers are open: 1 GB instead of 500 MB, with a warning from 400 MB, is
-probably better on AWS. Both limits would be checked while accepting, before anything is stored.
+Status: postponed 2026-12-30, not built. Checked while accepting, before anything is stored.
 
 **Too much is waiting.** An index accepts no more changes while 100 MB or 2,000 batches wait to be indexed (to
 measure). Indexing handled about 1 MB per second in the tests, so that is about two minutes of work.
@@ -214,35 +213,7 @@ measure). Indexing handled about 1 MB per second in the tests, so that is about 
 - Texts waiting for the model don't count. They can take hours, their documents are already found by words, and
   `GET` reports them.
 
-**The index is too large.** An index takes no new or replaced documents above 500 MB, or 100,000 documents with `meaning`.
-
-| | Why |
-|---|---|
-| 500 MB | 401 MB is the most we tried, with searches of 0.4 to 1.6 s on AWS. The goal is still 1 GB, once it is measured |
-| 150 MB on Cloudflare | 147 MB is the most we tried there, and searches of 100 MB already took up to 7 s |
-| 100,000 vectors | A search reads all of them, 39 MB of the 64 MB it may read, and `both` also needs room for the words |
-
-- The answer is `413`. A request with only deletes is always accepted, so an index that is full can shrink. Bytes of deleted
-  documents don't count, although a merge removes them only later.
-- What waits counts, too, with the size it was sent in, plus the new request itself. So a full queue can't push an index
-  over its limit. That size is an estimate: in the tests, 654 MB sent became an index of 401 MB. It is usually
-  too high, and replaced documents count twice until they are indexed. Only an index whose files are larger than what was sent, such
-  as one of very short documents, can end up slightly above the limit.
-- If only the waiting changes make it too large, the answer is `429` instead of `413`, because the documents may fit once
-  those are indexed.
-- The number of documents with `meaning` is counted the same way: `counter` and the manifest also keep the documents accepted
-  and applied.
-- The size is a setting of the deployment, `GHEPPIO_MAX_INDEX_MB`, because clouds differ in speed. Without it the limit is
-  500 MB, and `gheppio-deploy` sets 150 for Cloudflare. The code still doesn't know which cloud it runs on.
-
-**A warning comes first.** From 80% of either size limit, `GET /indexes/{index}` and the `202` answer to new documents
-have a `warning` in words, such as "the index has 412 of at most 500 MB". `GET` always shows the numbers:
-
-```http
-GET /indexes/notes
-→ 200 { .., "waiting": { "batches": 3, "bytes": 5100000 },
-        "limits": { "bytes": 500000000, "documents_with_meaning": 100000 } }
-```
+**The index is too large.** Planned with splitting the work on large indexes, which moves this limit much further away (section 17).
 
 ### Large documents
 
@@ -288,8 +259,7 @@ so a cold search needs several rounds. To keep them few, we fetch the parts we c
 first run. Blocks used by a search stay in memory until it ends, so every round makes progress.
 
 **Later: segments in groups.** Today all segments of an index are searched together, so memory grows
-with their number. Searching a few at a time and keeping only the best hits would limit it, at the
-cost of more rounds.
+with their number. Section 17 divides them into groups, searched by several functions at the same time.
 
 The cache is a small interface, the same on every cloud. The first version keeps blocks in memory. A
 cache that survives between requests can be added behind it without changing the search code or the
@@ -418,6 +388,7 @@ large for a Worker. They aren't in the first version.
 |---|---|---|
 | A real deployment on each cloud | AWS works, the others were never tried | Local and AWS |
 | A portable limit for the time and computing of message handlers | Merges and embedding must know how long they have | Small merges, a few texts per run |
+| Running a function for several keys at the same time | Large indexes (section 17). On Cloudflare only Durable Objects do this | One function searches the whole index |
 | Uploading a file in parts | Segments larger than memory | 16 MB cap |
 | Reading many ranges at once (`get_ranges`), if possible from a cache for files that never change | Cloudflare allows 6 storage requests at a time, so many small reads are slow there | Many `get_range` calls; about 120 MB per index on Cloudflare |
 | Building Tantivy's random-number dependencies for WebAssembly | `getrandom` and `uuid` need a compiler flag and a feature that only the final build can set | Checked by hand |
@@ -626,7 +597,7 @@ replacing documents in large indexes, on each cloud.
 
 **Step 3:** version numbers are done locally (2026-12-29). Random changes, late, repeated and without a
 version, must end like a simple model that applies them one by one. A request is limited to 1,000 changes.
-Still to do: refusing changes when too many wait, and a limit and warning for large indexes (section 5).
+Still to do: refusing changes when too many wait, and a limit and warning for large indexes (section 17).
 
 **Step 4:** Gheppio ran on AWS (2026-12-29), with made-up documents of about 2 KB, a tenth of them replacements:
 
@@ -705,7 +676,7 @@ That needs a fair test with real questions.
 | Tantivy doesn't officially support WebAssembly (#541 is still open), so an upgrade could break it | It works unpatched in step 0. Pin the version and run the Worker tests on every upgrade |
 | Too slow because of many storage requests | One file per segment, cached footers, fewer segments |
 | Still too slow on Cloudflare, where memory is small | Rondine could offer a cache that survives between requests, in a Durable Object there. Doesn't help with the 128 MB limit or WebAssembly |
-| Cold searches of large indexes are too slow on Cloudflare: 6 connections and 128 MB per Worker | `get_ranges` in Rondine, and a smaller size target there until then. Splitting a search over several Workers doesn't help: they share the 6 connections of the first request |
+| Cold searches of large indexes are too slow on Cloudflare: 6 connections and 128 MB per Worker | `get_ranges` in Rondine, and a smaller size target there until then. Splitting a search over several Workers doesn't help, because they share the 6 connections of the first request, but Durable Objects do (section 17) |
 | A plain Worker on Cloudflare's free plan can't index | Ask for the paid plan. Indexing in a Durable Object may work on the free one (not tried) |
 | Many tiny segments from frequent small writes | Index waiting batches together; merge early |
 | Memory for Tantivy and the model together is tight in a Worker: up to 119 of 128 MB with 2 merges and 2 searches at once, without JavaScript's copies | The rules in section 12; measure on Cloudflare before a release. If it fails, a small private app of its own makes the vectors |
@@ -722,3 +693,156 @@ That needs a fair test with real questions.
 3. Which languages matter first?
 4. Is a day for 100,000 long passages fast enough? More runs in parallel are faster, but use up more of an account's
    limit on functions that run at once.
+
+## 17. Large indexes
+
+Status: proposed 2026-12-30, not built. Numbers marked "to measure" are starting guesses.
+
+The goal: an app keeps adding documents to one index, and Gheppio decides how to spread the work. Nobody chooses a number of
+shards, and an index that fits in one function works exactly as today.
+
+### The idea: split the work, not the documents
+
+An index already consists of small files that never change, the segments. So a large index doesn't have to become several
+small ones. Its segments are divided into **groups**, and each group is searched by a function run of its own, a **helper**.
+
+| | Groups of segments (chosen) | Small indexes, documents assigned by `id` |
+|---|---|---|
+| Growing | A new group starts with the next segments. No data is copied | An index that is full must be divided while it changes |
+| One consistent version | Yes, there is still one manifest | Needs an agreement between several manifests |
+| Search | Every group | Every small index, so the same |
+| Finding older versions of a document | In all groups | In one small index |
+| Adding documents | One indexer per index | One per small index |
+
+The second way is only better at adding documents. It becomes necessary when one indexer or one manifest isn't enough (see
+"Where it ends"), and it can be added then without changing how groups work.
+
+### Groups
+
+- Each segment's entry in the manifest gets a `group` number. Every manifest replacement puts new segments into the smallest group,
+  adds a group when the average exceeds the target size, and gives one up when the others can take over its segments. At most
+  a few segments change groups at a time, so that what helpers have in memory stays useful.
+- **The target size** is a setting of the deployment, `GHEPPIO_GROUP_MB`, because clouds differ. The code still doesn't know
+  which cloud it runs on. A group is also full at 50,000 vectors (20 MB).
+
+| | Group | 32 groups | Why |
+|---|---|---|---|
+| Default, AWS | 300 MB | 9.6 GB | 400 MB took 0.4 to 1.6 s in one run. Fewer groups cost less and use fewer of the functions an account may run at once |
+| Cloudflare | 32 MB | 1 GB | 16 MB took 0.3 to 0.8 s, 100 MB up to 7 s |
+
+- With one group, the request searches it itself, as today, without a helper.
+- `group` is optional in the manifest, so existing indexes don't have to be created again.
+
+### Searching
+
+1. The request reads the manifest once. For `meaning` and `both` it also turns the query into a vector, once.
+2. **Count.** Each helper gets the entries of its group's segments and the query. It opens them and returns how many documents and
+   words there are, how often each word of the query occurs, and what each `prefix*` stands for.
+3. The request adds these up.
+4. **Rank.** The helpers get the totals and return their best hits, which the request merges by score and `id`.
+
+- **Results are exactly those of a search in one run,** not an approximation. Today's code already adds up the counts of all
+  segments first and then ranks each segment on its own. Other search engines often skip the count, and then scores depend on
+  where documents happen to be stored.
+- **All helpers search the same version,** because they get the entries from the request and don't read the manifest.
+- **By meaning** needs no count, since similarities don't depend on other documents. Each helper returns its best 100. For `both`,
+  the two lists are combined only after merging, because ranks in one group say nothing.
+- **Stored fields** come with the hits, up to 256 KB per helper. The request asks again for those of a final hit that didn't fit.
+- **A helper that fails** is asked once more. If it fails again, the search answers `503`. It never returns results of only
+  some groups.
+- **The byte budget** of 64 MB applies per helper instead of per search, and so does memory.
+- **What it costs in time:** two more trips between functions. The second may reach another copy, which has to read the blocks again.
+
+**Helpers remember.** Footers and the blocks used last stay in memory between requests, up to 32 MB per process (to measure). They can't
+be outdated, because files never change. A helper is called with a key, `{id}/{group}`, and Rondine tries to send the same key to the same memory.
+This also speeds up indexes with one group, if they are searched by a helper, too; whether that is worth the extra trip has to be measured.
+
+### Adding documents
+
+**Finding older versions** is what slows indexing down in large indexes: each run looks up every incoming `id` in every segment, four at a
+time. With several groups, helpers do it, one per group. The filter planned in section 5 then avoids most of these reads.
+
+Everything else stays: one indexer per index, conditional manifest replacement, the same clean-up and deletion. Merges may combine
+segments of different groups, and the result goes to the smallest one.
+
+### What Rondine needs
+
+A portable way for an app to run a function of its own for several keys at the same time and wait for all answers:
+
+```rust
+#[helper]
+async fn search_group(ctx: Ctx, input: GroupSearch) -> Result<GroupHits> { .. }
+
+let answers: Vec<Result<GroupHits>> = ctx.run_all(search_group, vec![(key, input), ..]).await;
+```
+
+- **Each call gets its own computing time, and as far as possible its own memory and connections.** Calls with the same key
+  *usually* reach the same memory. An app may only use that as a cache.
+- On AWS it is a Lambda function that invokes itself, on Cloudflare a Durable Object per key, on Azure and Google Cloud a
+  private call to itself, and locally a task.
+
+**Measured on Cloudflare (2026-12-30)** with a small Worker. Each part read 12 pieces of 256 KB from the bucket; median of 4 rounds:
+
+| Parts | One Worker | A Worker that calls itself | One Durable Object per part |
+|---|---|---|---|
+| 1 | 0.27 s | 0.24 s | 0.34 s |
+| 4 | 0.69 s | 0.66 s | 0.52 s |
+| 16 | 3.1 s | 2.9 s | 0.54 s |
+
+A Worker that calls itself stays in the same memory and shares the 6 connections. Durable Objects had almost always memory of their
+own and didn't share the connections. Not measured: more than 16, several searches in the same object at once, and real searches.
+
+### What a search costs
+
+It grows with the index, because every segment is asked. If a segment takes about 10 storage requests (to measure) and has
+16 MB, then without anything in memory:
+
+| Index | Storage requests per search | 1,000 searches, storage requests only |
+|---|---|---|
+| 100 MB | 60 | about $0.03 |
+| 1 GB | 640 | about $0.25 |
+| 9.6 GB | 6,000 | about $2.40 |
+
+These use list prices of about $0.40 per million reads and leave out computing time. Splitting makes large searches fast, not cheap. What
+helpers remember makes them cheaper, and so would larger segments, once merging doesn't need them in memory.
+
+**Functions at once.** Accounts can have a low limit; ours on AWS is 10. A search in 1 GB would use 5 of them, so an account
+with large indexes needs a higher one. If the cloud refuses a helper, the search waits briefly, then answers `503`.
+
+### Where it ends
+
+"Any amount" is not true, but the end is much further away:
+
+| What | Roughly at |
+|---|---|
+| 32 groups (to measure) | 9.6 GB on AWS, 1 GB on Cloudflare |
+| The manifest, 400 KB for all segments | 1,300 segments at 300 bytes, so 10 to 20 GB |
+| One indexer | About 1 MB of documents per second, or 3 hours for 10 GB |
+
+- **The size limit is this end.** At 32 full groups, new documents are refused with `413`. Deletes are still accepted. From 80% on,
+  `GET /indexes/{index}` and the `202` answer have a `warning`. What waits counts, too, with the size it was sent in.
+- **Beyond it, documents are assigned by `id`,** each share with a manifest and an indexer of its own. When a share is divided, both new ones can
+  start with the same files and hide the documents that aren't theirs, until merges have rewritten them. So nothing has to wait for
+  copying. Clean-up must then know that two manifests can list a file. Not planned until someone needs it.
+
+### Tests
+
+- **Same as one run.** Random documents, changes and queries, with 1 to 8 groups and segments assigned at random: same hits, same order and
+  the same scores to the last digit, for `words`, `meaning` and `both`.
+- **Helpers that fail,** once and always, in each round. Never an answer with a group missing.
+- **Changes during a search:** indexing, merging, moving segments between groups, and deleting the index between the two rounds.
+- **Groups stay balanced** while an index grows and shrinks, and few segments move.
+- **On AWS and Cloudflare:** an index of 1 GB, cold and warm, one and ten searches at a time, while documents are added. Requests,
+  time and cost per search.
+
+### Steps
+
+| Step | Result | Needs Rondine |
+|---|---|---|
+| 1 | Count and rank are separate, groups are in the manifest and searched one after the other in the same process. Memory no longer grows with the index | No |
+| 2 | Helpers search the groups at the same time | Yes |
+| 3 | Helpers find older versions, and the filter per segment | Partly |
+| 4 | Helpers remember footers and blocks | No |
+| 5 | 1 GB on AWS and Cloudflare. Then set the sizes, the limit and the warning | Yes |
+
+**Decide after step 5** whether anyone needs more than this.

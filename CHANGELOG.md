@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/aaaristo/gheppio/compare/v0.0.3...v0.0.4) - 2026-12-30
+
+### Added
+
+- run on Cloudflare ([#11](https://github.com/aaaristo/gheppio/pull/11))
+
 ## [0.0.3](https://github.com/aaaristo/gheppio/compare/v0.0.2...v0.0.3) - 2026-12-30
 
 ### Fixed

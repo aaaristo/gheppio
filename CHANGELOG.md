@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/aaaristo/gheppio/compare/v0.0.5...v0.0.6) - 2026-12-31
+
+### Added
+
+- large indexes are split automatically and searched in groups at the same time. Tried with 1 GB on AWS and Cloudflare:
+  a typical search takes 1 s and 3 s ([#15](https://github.com/aaaristo/gheppio/pull/15))
+- settings `GHEPPIO_GROUP_MB` and `GHEPPIO_FAN_OUT`. A project of your own that runs Gheppio on Cloudflare should set
+  `GHEPPIO_GROUP_MB` to 32 ([#15](https://github.com/aaaristo/gheppio/pull/15))
+
+### Changed
+
+- needs Rondine 0.0.12 ([#15](https://github.com/aaaristo/gheppio/pull/15))
+
+### Fixed
+
+- adding documents to a large index is much faster, and no longer exceeds the computing time of a Worker at 1 GB
+  ([#15](https://github.com/aaaristo/gheppio/pull/15))
+
 ## [0.0.5](https://github.com/aaaristo/gheppio/compare/v0.0.4...v0.0.5) - 2026-12-30
 
 ### Added

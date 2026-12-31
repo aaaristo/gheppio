@@ -14,7 +14,7 @@ pub use deleted::{deleted_since, Deleted};
 pub use document::Document;
 pub use pack::PackDirectory;
 pub use schema::{FieldType, IndexSchema, Meaning};
-pub use search::{find, Found, Hit, Match, Search, SearchRequest, MAX_LIMIT};
+pub use search::{find, Counts, Found, Hit, Match, Placed, Search, SearchRequest, MAX_LIMIT};
 pub use text::TEXT_RULES;
 
 use rondine::{Error, Result};
@@ -176,7 +176,7 @@ mod tests {
                         (d.get_first(compiled.id).unwrap().as_str().unwrap().to_string(), score)
                     })
                     .collect();
-                let found: Vec<_> = found.into_iter().map(|h| (h.id, h.score)).collect();
+                let found: Vec<_> = found.into_iter().map(|h| (h.hit.id, h.hit.score)).collect();
                 assert_eq!(found, expected, "{query}");
                 hits += found.len();
             }
@@ -206,7 +206,7 @@ mod tests {
                 match n < 2 && i % 5 == n {
                     true => {
                         let dir = PackDirectory::whole(s.bytes.clone(), s.footer).unwrap();
-                        let found = find(&schema, &dir, &["none", d.id.as_str()], true).unwrap().unwrap();
+                        let found = find(&schema, &dir, &["a none", d.id.as_str()], true).unwrap().unwrap();
                         assert_eq!(found, [Found { id: 1, doc: i as u32, version: d.version }]);
                         deleted.insert(found[0].doc);
                     }
@@ -223,7 +223,7 @@ mod tests {
             let request = SearchRequest { query: query.into(), limit: Some(limit), ..Default::default() };
             let mut search = Search::new(&schema, &request).unwrap();
             search.add(PackDirectory::whole(s.bytes.clone(), s.footer).unwrap(), Deleted::none(s.documents));
-            search.run().unwrap().unwrap()
+            search.run().unwrap().unwrap().into_iter().map(|p| p.hit).collect::<Vec<_>>()
         };
         for query in ["", "w1", "w1 w2", "\"w1 w2\"", "w0 w5", "w1 w199*", "owner:o1", "-w1"] {
             for limit in [1, 10, 100] {
@@ -236,6 +236,50 @@ mod tests {
         let mut all: Vec<_> = left.iter().map(|d| d.id.clone()).collect();
         all.sort();
         assert_eq!(first, all[..3]);
+    }
+
+    /// Few `id`s are looked up one by one, many in one pass. Both must find the same, whatever is missing.
+    #[test]
+    fn ids_are_found_in_any_number() {
+        let schema = schema();
+        let mut documents = documents(2_000);
+        for (i, d) in documents.iter_mut().enumerate() {
+            d.id = format!("k{:05}", i * 7 % 2_000 * 3 + 300); // every third number, in another order
+            d.version = (i % 2 == 0).then_some(i as u64);
+        }
+        let s = build(&schema, &documents.iter().collect::<Vec<_>>()).unwrap();
+        let stored: BTreeMap<&str, (u32, Option<u64>)> =
+            documents.iter().enumerate().map(|(i, d)| (d.id.as_str(), (i as u32, d.version))).collect();
+        let (mut few, mut many, mut nothing) = (0, 0, 0);
+        for step in [1, 2, 3, 7, 50, 900, 1_200, 1_500, 1_999, 2_100] {
+            // from before the first to after the last, only in the middle, and outside
+            for range in [0..6_800, 300..301, 300..6_300, 297..6_300, 2_000..2_900, 0..299, 6_298..7_000] {
+                for versions in [false, true] {
+                    let ids: Vec<String> = range.clone().step_by(step).map(|n| format!("k{n:05}")).collect();
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    let dir = PackDirectory::from_footer(s.bytes.len(), &s.bytes[s.bytes.len() - s.footer..]).unwrap();
+                    let mut rounds = 0;
+                    let found = loop {
+                        if let Some(found) = find(&schema, &dir, &ids, versions).unwrap() {
+                            break found;
+                        }
+                        let missing = dir.take_missing();
+                        assert!(!missing.is_empty(), "stuck");
+                        missing.into_iter().for_each(|r| dir.supply(r.start, &s.bytes[r]));
+                        rounds += 1;
+                    };
+                    assert!(rounds <= 4, "{rounds} rounds");
+                    let expected: Vec<_> = (ids.iter().enumerate())
+                        .filter_map(|(id, text)| stored.get(text).map(|(doc, v)| Found { id, doc: *doc, version: v.filter(|_| versions) }))
+                        .collect();
+                    assert_eq!(found, expected, "{range:?} step {step}");
+                    *(if ids.len() * search::LOOKUP_COST > 2_000 { &mut many } else { &mut few }) += found.len();
+                    nothing += usize::from(found.is_empty());
+                }
+            }
+        }
+        assert!(few > 20 && many > 5_000 && nothing > 10, "the test does too little: {few} {many} {nothing}");
+        assert_eq!(find(&schema, &PackDirectory::whole(s.bytes, s.footer).unwrap(), &[], true).unwrap().unwrap(), []);
     }
 
     fn documents_with(body: &str) -> serde_json::Map<String, serde_json::Value> {

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use rondine::prelude::*;
 
 use crate::engine::{Document, IndexSchema};
+use crate::groups;
 
 /// Version of the layout of the table, the bucket and the segment files.
 pub const FORMAT: u32 = 5;
@@ -103,6 +104,13 @@ pub struct SegmentEntry {
     pub texts: Option<Texts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vectors: Vec<VectorPart>,
+    /// Segments with the same number are searched together (`groups`).
+    #[serde(default, skip_serializing_if = "is_first")]
+    pub group: u16,
+}
+
+fn is_first(group: &u16) -> bool {
+    *group == 0
 }
 
 /// A file with texts of one segment.
@@ -442,9 +450,11 @@ pub async fn is_deleted(ctx: &Ctx, index: &Index) -> Result<bool> {
 
 /// Makes a new version of the index current, and notes the files it no longer lists. `false` if
 /// the manifest changed since it was read.
-pub async fn commit(ctx: &Ctx, index: &Index, mut doc: Doc<Record>, m: Manifest) -> Result<bool> {
+pub async fn commit(ctx: &Ctx, index: &Index, mut doc: Doc<Record>, mut m: Manifest) -> Result<bool> {
     let Data::Manifest(before) = &doc.data else { return Err(Error::internal("the manifest record is damaged")) };
     let retired: Vec<_> = before.files(index).difference(&m.files(index)).cloned().collect();
+    let known = before.segments.iter().map(|s| s.id).collect();
+    groups::balance(&mut m.segments, &known, groups::target(ctx)?);
     doc.data = Data::Manifest(m);
     let table = ctx.table::<Record>();
     let mut batch = table.batch(Record::partition(&index.name)).replace(&doc);

@@ -26,8 +26,9 @@ const TRY_SPACING: Duration = Duration::from_secs(30);
 /// How long a chain of messages has the index for itself. Longer than a round takes, and short because
 /// nobody indexes for that long if the chain is lost.
 const HOLD: Duration = Duration::from_secs(120);
-/// Segments looked through at the same time for documents that are replaced.
-const PARALLEL_SEGMENTS: usize = 4;
+/// Segments looked through at the same time for documents that are replaced. Not all at once, because each needs its
+/// dictionary of `id`s in memory.
+const PARALLEL_SEGMENTS: usize = 16;
 
 /// Stores a batch and gives it the next sequence number. A call with the same id as an earlier one
 /// changes nothing and gets the earlier number: accepted again, it could undo newer changes.
@@ -307,18 +308,14 @@ struct Older {
 async fn find_older(ctx: &Ctx, index: &Index, m: &Manifest, changes: &BTreeMap<String, Edit>) -> Result<Vec<Older>> {
     let ids: Vec<&str> = changes.keys().map(String::as_str).collect();
     let versions = changes.values().any(|c| c.version.is_some() && !c.forced);
-    // not all at once, because each needs the segment's dictionary in memory
-    let mut out = vec![];
-    for (group, entries) in m.segments.chunks(PARALLEL_SEGMENTS).enumerate() {
-        let found = entries.iter().map(|s| find_in(ctx, index, &m.schema, s, &ids, versions));
-        for (i, found) in futures::future::try_join_all(found).await?.into_iter().enumerate() {
-            if let Some((deleted, found)) = found {
-                let documents = found.into_iter().map(|f| (ids[f.id].to_string(), f)).collect();
-                out.push(Older { segment: group * PARALLEL_SEGMENTS + i, deleted, documents });
-            }
-        }
-    }
-    Ok(out)
+    let looks: Vec<_> = m.segments.iter().map(|s| find_in(ctx, index, &m.schema, s, &ids, versions)).collect();
+    let found: Vec<_> = futures::stream::iter(looks).buffered(PARALLEL_SEGMENTS).try_collect().await?;
+    let older = |(segment, found): (usize, Option<(Deleted, Vec<Found>)>)| {
+        let (deleted, found) = found?;
+        let documents = found.into_iter().map(|f| (ids[f.id].to_string(), f)).collect();
+        Some(Older { segment, deleted, documents })
+    };
+    Ok(found.into_iter().enumerate().filter_map(older).collect())
 }
 
 /// The documents of one segment with these `id`s that are still valid, if there are any.

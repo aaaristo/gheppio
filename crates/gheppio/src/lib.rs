@@ -11,6 +11,7 @@
 mod api;
 mod embedder;
 mod engine;
+mod groups;
 mod indexing;
 mod meaning;
 mod model;
@@ -31,6 +32,10 @@ pub fn app() -> App {
         .endpoints(endpoints![api::create_index, api::get_index, api::delete_index, api::add_documents, api::search])
         .tables(tables![model::Record])
         .bucket::<model::Files>()
+        .var_or(groups::GROUP_MB, "300")
+        .var_or(groups::FAN_OUT, "32")
+        .piece(searching::count_group)
+        .piece(searching::search_group)
         .on_change(indexing::record_changed)
         .on_message(indexing::index_batches)
         .on_message(upkeep::merge_segments)

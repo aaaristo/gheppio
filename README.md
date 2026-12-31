@@ -70,6 +70,17 @@ rondine up aws        # asks, then creates it
 For Cloudflare, set `GHEPPIO_CLOUDFLARE_ACCOUNT` and use `cloudflare` instead of `aws`. It needs Cloudflare's
 paid plan and no Docker.
 
+A large index is searched in groups, each by a function run of its own at the same time. Two settings, taken from the environment
+by `rondine up`, change how:
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `GHEPPIO_GROUP_MB` | Size of a group | 300, on Cloudflare 32 |
+| `GHEPPIO_FAN_OUT` | Groups that one search works on at the same time, 1 to 32 | 32 |
+
+A new AWS account may only run 10 functions at once, which covers everything in it. Searches in large indexes still work, but
+take longer or end with `503`. Ask AWS for more "Concurrent executions" of Lambda under Service Quotas, or lower `GHEPPIO_FAN_OUT`.
+
 An app that calls Gheppio runs in the same account and region, and says where to find it in its own
 deploy crate: `Env::new().callee("gheppio", callee("aws", "aws"))`.
 
@@ -80,7 +91,8 @@ Rondine deploys apps of the project it runs in. It depends on `gheppio` and `ron
 pub use gheppio::app;
 ```
 
-Pass its `app()` to `rondine_deploy::run`, and use `Env::new().private()` for every cloud.
+Pass its `app()` to `rondine_deploy::run`, and use `Env::new().private()` for every cloud. On Cloudflare, also set
+`.var("GHEPPIO_GROUP_MB", "32")` on the target.
 
 ## Development
 

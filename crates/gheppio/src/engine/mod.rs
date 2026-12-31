@@ -14,7 +14,7 @@ pub use deleted::{deleted_since, Deleted};
 pub use document::Document;
 pub use pack::PackDirectory;
 pub use schema::{FieldType, IndexSchema, Meaning};
-pub use search::{find, Found, Hit, Match, Search, SearchRequest, MAX_LIMIT};
+pub use search::{find, Counts, Found, Hit, Match, Placed, Search, SearchRequest, MAX_LIMIT};
 pub use text::TEXT_RULES;
 
 use rondine::{Error, Result};
@@ -176,7 +176,7 @@ mod tests {
                         (d.get_first(compiled.id).unwrap().as_str().unwrap().to_string(), score)
                     })
                     .collect();
-                let found: Vec<_> = found.into_iter().map(|h| (h.id, h.score)).collect();
+                let found: Vec<_> = found.into_iter().map(|h| (h.hit.id, h.hit.score)).collect();
                 assert_eq!(found, expected, "{query}");
                 hits += found.len();
             }
@@ -223,7 +223,7 @@ mod tests {
             let request = SearchRequest { query: query.into(), limit: Some(limit), ..Default::default() };
             let mut search = Search::new(&schema, &request).unwrap();
             search.add(PackDirectory::whole(s.bytes.clone(), s.footer).unwrap(), Deleted::none(s.documents));
-            search.run().unwrap().unwrap()
+            search.run().unwrap().unwrap().into_iter().map(|p| p.hit).collect::<Vec<_>>()
         };
         for query in ["", "w1", "w1 w2", "\"w1 w2\"", "w0 w5", "w1 w199*", "owner:o1", "-w1"] {
             for limit in [1, 10, 100] {

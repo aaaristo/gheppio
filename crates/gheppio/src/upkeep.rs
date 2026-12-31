@@ -133,7 +133,7 @@ pub(crate) async fn deleted(ctx: &Ctx, index: &Index, s: &SegmentEntry) -> Resul
 pub(crate) async fn upload(ctx: &Ctx, index: &Index, s: engine::Segment) -> Result<SegmentEntry> {
     let id = ctx.ulid();
     let entry =
-        SegmentEntry { id, size: s.bytes.len() as u64, footer: s.footer as u64, documents: s.documents, deletes: None, texts: None, vectors: vec![] };
+        SegmentEntry { id, size: s.bytes.len() as u64, footer: s.footer as u64, documents: s.documents, deletes: None, texts: None, vectors: vec![], group: 0 };
     ctx.bucket::<Files>().put(segment_path(index, id), s.bytes).await?;
     Ok(entry)
 }

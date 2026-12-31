@@ -19,7 +19,7 @@ use super::schema::{Compiled, IndexSchema, ID, VERSION};
 
 pub const MAX_LIMIT: usize = 100;
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchRequest {
     #[serde(default)]
@@ -37,7 +37,7 @@ pub struct SearchRequest {
     pub at_least: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Match {
     #[default]
@@ -53,6 +53,26 @@ pub struct Hit {
     /// `parent` and the stored fields.
     #[serde(flatten)]
     pub fields: Map<String, Value>,
+}
+
+/// A hit, and where it is stored: its segment, by the order they were added, and its number there.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    pub hit: Hit,
+    pub segment: usize,
+    pub doc: u32,
+}
+
+/// What some of the segments add to the statistics of a search. Only valid for the same request and schema.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Counts {
+    documents: u64,
+    /// Words per field, by the number of the field.
+    words: Vec<(u32, u64)>,
+    /// Documents with each word of the query, in the order of `Search::words`.
+    frequencies: Vec<u64>,
+    /// What each prefix stands for, in the order of `Plan::prefixes`.
+    prefixes: Vec<Vec<String>>,
 }
 
 pub(super) fn open(dir: &(impl Directory + Clone)) -> tantivy::Result<Searcher> {
@@ -111,8 +131,11 @@ pub struct Search {
     /// The query without prefixes, to know its words.
     words: Vec<(Term, bool)>,
     limit: usize,
+    by_meaning: bool,
     segments: Vec<Segment>,
     statistics: Statistics,
+    /// `statistics` is complete, and already includes the segments of this search.
+    totals: bool,
     expansions: Expansions,
     winners: Option<Vec<(f32, usize, u32)>>,
 }
@@ -132,8 +155,10 @@ impl Search {
             plan,
             words: words.into_iter().collect(),
             limit,
+            by_meaning: request.by == Match::Meaning,
             segments: vec![],
             statistics: Statistics::default(),
+            totals: false,
             expansions: Expansions::new(),
             winners: None,
         })
@@ -187,9 +212,73 @@ impl Search {
         self.segments.push(Segment { dir, searcher: None, counted: false, deleted, ranks: None, top: None });
     }
 
+    /// Whether this search must know the counts of all segments: scores depend on them, and so does whether a
+    /// prefix stands for too many words.
+    pub fn needs_counts(&self) -> bool {
+        let ranked = !self.by_meaning && !self.words.is_empty();
+        ranked || !self.plan.prefixes().is_empty()
+    }
+
+    /// Adds what other segments counted.
+    pub fn add_counts(&mut self, c: Counts) -> Result<()> {
+        let prefixes = self.plan.prefixes();
+        if c.frequencies.len() != self.words.len() || c.prefixes.len() != prefixes.len() {
+            return Err(Error::internal("the counts are of another search"));
+        }
+        if !self.totals {
+            self.statistics.documents += c.documents;
+            for ((t, _), n) in self.words.iter().zip(c.frequencies) {
+                *self.statistics.frequencies.entry(t.clone()).or_default() += n;
+            }
+            for (f, n) in c.words {
+                *self.statistics.words.entry(Field::from_field_id(f)).or_default() += n;
+            }
+        }
+        for (prefix, words) in prefixes.into_iter().zip(c.prefixes) {
+            let all = self.expansions.entry(prefix.clone()).or_default();
+            all.extend(words);
+            if all.len() > MAX_PREFIX_WORDS {
+                return Err(too_many(&prefix));
+            }
+        }
+        Ok(())
+    }
+
+    /// Uses these counts of all segments, instead of only those that this search has.
+    pub fn set_totals(&mut self, c: Counts) -> Result<()> {
+        self.add_counts(c)?;
+        self.totals = true;
+        Ok(())
+    }
+
+    /// The counts so far, without the words of prefixes: a segment only needs those it has itself.
+    pub fn totals(&self) -> Counts {
+        Counts { prefixes: vec![vec![]; self.plan.prefixes().len()], ..self.counts() }
+    }
+
+    fn counts(&self) -> Counts {
+        let st = &self.statistics;
+        let words_of = |p: &Prefix| self.expansions.get(p).map(|w| w.iter().cloned().collect()).unwrap_or_default();
+        Counts {
+            documents: st.documents,
+            words: st.words.iter().map(|(f, n)| (f.field_id(), *n)).collect(),
+            frequencies: self.words.iter().map(|(t, _)| st.frequencies.get(t).copied().unwrap_or(0)).collect(),
+            prefixes: self.plan.prefixes().iter().map(words_of).collect(),
+        }
+    }
+
+    /// Counts all segments of this search. `None` as in `run`.
+    pub fn count_all(&mut self) -> Result<Option<Counts>> {
+        let mut complete = true;
+        for i in 0..self.segments.len() {
+            complete &= self.count(i)?;
+        }
+        Ok(complete.then(|| self.counts()))
+    }
+
     /// Runs as far as the blocks in memory allow. `None` means: fetch what `take_missing`
     /// returns, `supply` it and run again.
-    pub fn run(&mut self) -> Result<Option<Vec<Hit>>> {
+    pub fn run(&mut self) -> Result<Option<Vec<Placed>>> {
         // Each phase needs the one before to be complete in every segment. Within a phase all
         // segments go as far as they can, to ask for many blocks at once.
         let mut complete = true;
@@ -221,21 +310,31 @@ impl Search {
             }
             all
         });
-        let mut hits = vec![];
-        for (score, i, doc) in winners.iter() {
-            let s = &self.segments[*i];
-            let Some(searcher) = &s.searcher else { continue };
-            match s.wait(searcher.doc::<TantivyDocument>(DocAddress::new(0, *doc)))? {
-                Some(d) => hits.push(hit(&self.compiled, *score, &d)),
+        let winners = winners.clone();
+        let Some(mut hits) = self.load(&winners)? else { return Ok(None) };
+        hits.sort_by(|a, b| b.hit.score.total_cmp(&a.hit.score).then_with(|| a.hit.id.cmp(&b.hit.id)));
+        hits.truncate(self.limit);
+        Ok(Some(hits))
+    }
+
+    /// Reads the stored fields of documents, given as score, segment and number. `None` as in `run`.
+    pub fn load(&mut self, documents: &[(f32, usize, u32)]) -> Result<Option<Vec<Placed>>> {
+        let (mut hits, mut complete) = (vec![], true);
+        for &(score, segment, doc) in documents {
+            let s = &mut self.segments[segment];
+            if s.searcher.is_none() {
+                s.searcher = s.wait(open(&s.dir))?;
+            }
+            let found = match &s.searcher {
+                Some(searcher) => s.wait(searcher.doc::<TantivyDocument>(DocAddress::new(0, doc)))?,
+                None => None,
+            };
+            match found {
+                Some(d) => hits.push(Placed { hit: hit(&self.compiled, score, &d), segment, doc }),
                 None => complete = false,
             }
         }
-        if !complete {
-            return Ok(None);
-        }
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-        hits.truncate(self.limit);
-        Ok(Some(hits))
+        Ok(complete.then_some(hits))
     }
 
     /// Opens a segment, adds its statistics and expands prefixes. `false` if a block is missing.
@@ -249,14 +348,14 @@ impl Search {
         }
         let Some(searcher) = &s.searcher else { return Ok(false) };
         let mut complete = true;
-        let (mut frequencies, mut tokens, mut expansions) = (vec![], HashMap::new(), vec![]);
+        let (mut c, mut tokens) = (Counts::default(), BTreeMap::new());
         for (term, positions) in &self.words {
             match s.wait(searcher.doc_freq(term))? {
-                Some(n) => frequencies.push((term, n)),
+                Some(n) => c.frequencies.push(n),
                 None => complete = false,
             }
             match s.wait(searcher.total_num_tokens(term.field()))? {
-                Some(n) => _ = tokens.insert(term.field(), n),
+                Some(n) => _ = tokens.insert(term.field().field_id(), n),
                 None => complete = false,
             }
             let option = if *positions { IndexRecordOption::WithFreqsAndPositions } else { IndexRecordOption::WithFreqs };
@@ -274,29 +373,18 @@ impl Search {
                 let term = Term::from_field_text(prefix.field, w);
                 complete &= s.wait(prefetch(searcher, &term, IndexRecordOption::Basic))?.is_some();
             }
-            expansions.push((prefix, words));
+            c.prefixes.push(words);
         }
         if !complete {
             return Ok(false);
         }
 
-        // nothing above changed the totals, so each segment is counted exactly once
-        for (t, n) in frequencies {
-            *self.statistics.frequencies.entry(t.clone()).or_default() += n;
-        }
-        for (f, n) in tokens {
-            *self.statistics.words.entry(f).or_default() += n;
-        }
         // deleted documents count until a merge removes them, as they do in the words' statistics
-        self.statistics.documents += searcher.segment_readers().iter().map(|r| r.max_doc() as u64).sum::<u64>();
-        for (prefix, words) in expansions {
-            let all = self.expansions.entry(prefix.clone()).or_default();
-            all.extend(words);
-            if all.len() > MAX_PREFIX_WORDS {
-                return Err(too_many(&prefix));
-            }
-        }
-        s.counted = true;
+        c.documents = searcher.segment_readers().iter().map(|r| r.max_doc() as u64).sum();
+        c.words = tokens.into_iter().collect();
+        // nothing above changed the totals, so each segment is counted exactly once
+        self.add_counts(c)?;
+        self.segments[i].counted = true;
         Ok(true)
     }
 

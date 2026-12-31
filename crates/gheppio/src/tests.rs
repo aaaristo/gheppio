@@ -1,5 +1,7 @@
 //! The tests of step 1 (DESIGN.md, section 13), against Rondine's local runtime.
 
+mod groups;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -15,6 +17,8 @@ use crate::model::*;
 enum Crash {
     /// Once, after this many steps.
     After(usize),
+    /// Once, at this step.
+    Once(&'static str),
     /// Every time at this step.
     At(&'static str),
 }
@@ -55,6 +59,11 @@ pub async fn at_step(name: &'static str) -> Result<()> {
             *n -= 1;
             false
         }
+        Some(Crash::Once(at)) if *at == name => {
+            *c = None;
+            true
+        }
+        Some(Crash::Once(_)) => false,
         Some(Crash::At(at)) => *at == name,
         None => false,
     });
@@ -1541,6 +1550,8 @@ async fn a_repeated_delete_spares_a_new_index() {
 async fn a_crash_while_deleting_leaves_nothing() {
     let mut steps = BTreeSet::new();
     for again in [false, true] {
+        // the number of steps varies by one, so counting alone may miss the last one
+        let mut last = false;
         for n in 0.. {
             assert!(n < 200, "the steps don't end");
             let rt = runtime_with_meaning();
@@ -1552,7 +1563,7 @@ async fn a_crash_while_deleting_leaves_nothing() {
                 }
             }
             CRASHED.take();
-            CRASH.set(Some(Crash::After(n)));
+            CRASH.set(Some(if last { Crash::Once("remove: call forgotten") } else { Crash::After(n) }));
             assert!(delete_index(&rt, "c1").await);
             if again {
                 create_with_meaning(&rt).await;
@@ -1574,10 +1585,11 @@ async fn a_crash_while_deleting_leaves_nothing() {
                 assert_eq!(names(&matching(&rt, "both", "kestrel", json!({})).await), ["new"], "{at:?}");
             }
             only_the_current_index_is_left(&rt, again, &format!("after a crash at step {n}, {at:?}")).await;
-            if ended {
+            steps.extend(at);
+            if last {
                 break;
             }
-            steps.extend(at);
+            last = ended;
         }
     }
     for step in ["delete: index read", "delete: index deleted", "remove: file deleted", "remove: row deleted", "remove: call forgotten"] {

@@ -696,7 +696,8 @@ That needs a fair test with real questions.
 
 ## 17. Large indexes
 
-Status: proposed 2026-12-30, not built. Numbers marked "to measure" are starting guesses.
+Status: steps 1 and 2 work locally since 2026-12-31 (Rondine 0.0.12), not tried in a cloud yet. Numbers marked "to measure" are
+starting guesses.
 
 The goal: an app keeps adding documents to one index, and Gheppio decides how to spread the work. Nobody chooses a number of
 shards, and an index that fits in one function works exactly as today.
@@ -720,8 +721,8 @@ The second way is only better at adding documents. It becomes necessary when one
 ### Groups
 
 - Each segment's entry in the manifest gets a `group` number. Every manifest replacement puts new segments into the smallest group,
-  adds a group when the average exceeds the target size, and gives one up when the others can take over its segments. At most
-  a few segments change groups at a time, so that what helpers have in memory stays useful.
+  adds a group when the average exceeds the target size, and gives one up when the others would be less than three quarters full
+  with its segments. Otherwise at most 4 segments change groups at a time, so that what helpers have in memory stays useful.
 - **The target size** is a setting of the deployment, `GHEPPIO_GROUP_MB`, because clouds differ. The code still doesn't know
   which cloud it runs on. A group is also full at 50,000 vectors (20 MB).
 
@@ -745,10 +746,11 @@ The second way is only better at adding documents. It becomes necessary when one
   segments first and then ranks each segment on its own. Other search engines often skip the count, and then scores depend on
   where documents happen to be stored.
 - **All helpers search the same version,** because they get the entries from the request and don't read the manifest.
-- **By meaning** needs no count, since similarities don't depend on other documents. Each helper returns its best 100. For `both`,
-  the two lists are combined only after merging, because ranks in one group say nothing.
+- **By meaning** needs no count, since similarities don't depend on other documents. (Only a `prefix*` is counted, because its limit
+  of 1,000 words applies to the whole index.) Each helper returns as many hits as asked for. For `both`, it returns its best 100 by words and by
+  meaning, and the two lists are combined only after merging, because ranks in one group say nothing.
 - **Stored fields** come with the hits, up to 256 KB per helper. The request asks again for those of a final hit that didn't fit.
-- **A helper that fails** is asked once more. If it fails again, the search answers `503`. It never returns results of only
+- **A helper that fails,** or takes longer than 12 seconds, is asked once more. If it fails again, the search answers `503`. It never returns results of only
   some groups.
 - **The byte budget** of 64 MB applies per helper instead of per search, and so does memory.
 - **What it costs in time:** two more trips between functions. The second may reach another copy, which has to read the blocks again.
@@ -767,7 +769,7 @@ segments of different groups, and the result goes to the smallest one.
 
 ### What Rondine needs
 
-A **fan-out**: a portable way for an app to run one of its own handlers for many inputs at the same time and wait for all answers:
+A **fan-out**, available since Rondine 0.0.12: a portable way for an app to run one of its own handlers for many inputs at the same time and wait for all answers:
 
 ```rust
 let answers: Vec<Result<GroupHits>> = ctx.fan_out(search_group, inputs).concurrency(32).await;
@@ -777,7 +779,7 @@ let answers: Vec<Result<GroupHits>> = ctx.fan_out(search_group, inputs).concurre
   AWS the Lambda function invokes itself, on Cloudflare Durable Objects with names from a fixed set do the work and store nothing, on Azure and
   Google Cloud it is a private call to itself, and locally a task.
 - **`concurrency`** is how many pieces of one fan-out run at once. The others wait. Gheppio takes it from a setting of the deployment,
-  `GHEPPIO_FAN_OUT`, which is 32 by default.
+  `GHEPPIO_FAN_OUT`, which is 32 by default and at most. There can be more groups than that: the others take turns.
 - **When the cloud refuses a piece** because too many functions run, Rondine waits briefly and tries it again until the time is up. That is
   safe, because a refused piece never started. A piece that started and failed isn't repeated by Rondine.
 
@@ -839,12 +841,12 @@ an account should ask AWS for a higher limit or lower `GHEPPIO_FAN_OUT`. The REA
 
 ### Steps
 
-| Step | Result | Needs Rondine |
+| Step | Result | Status |
 |---|---|---|
-| 1 | Count and rank are separate, groups are in the manifest and searched one after the other in the same process. Memory no longer grows with the index | No |
-| 2 | Helpers search the groups at the same time | Yes |
-| 3 | Helpers find older versions, and the filter per segment | Partly |
-| 4 | Helpers remember footers and blocks | No |
-| 5 | 1 GB on AWS and Cloudflare. Then set the sizes, the limit and the warning | Yes |
+| 1 | Count and rank are separate, and groups are in the manifest | Done, tested locally |
+| 2 | Helpers search the groups at the same time | Done, tested locally |
+| 3 | Helpers find older versions, and the filter per segment | |
+| 4 | Helpers remember footers and blocks | |
+| 5 | 1 GB on AWS and Cloudflare. Then set the sizes, the limit and the warning | |
 
 **Decide after step 5** whether anyone needs more than this.

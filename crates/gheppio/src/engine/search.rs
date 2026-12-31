@@ -7,6 +7,7 @@ use rondine::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tantivy::directory::Directory;
+use tantivy::postings::TermInfo;
 use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Query};
 use tantivy::schema::{Field, IndexRecordOption, Value as _};
 use tantivy::{DocAddress, DocSet, Index, ReloadPolicy, Searcher, TantivyDocument, Term, TERMINATED};
@@ -497,21 +498,47 @@ pub struct Found {
     pub version: Option<u64>,
 }
 
-/// Looks for documents with these `id`s, and reads their versions if asked to. `None` if a block is
-/// missing, as in `Search::run`.
+/// Looking up one `id` takes as long as passing this many in the dictionary, roughly.
+pub(super) const LOOKUP_COST: usize = 300;
+
+/// Looks for documents with these `id`s, which must be sorted, and reads their versions if asked to. `None` if a
+/// block is missing, as in `Search::run`.
 pub fn find(schema: &IndexSchema, dir: &PackDirectory, ids: &[&str], versions: bool) -> Result<Option<Vec<Found>>> {
+    debug_assert!(ids.is_sorted());
     let id = schema.compile()?.id;
     let run = || -> tantivy::Result<Vec<Found>> {
         let s = open(dir)?;
         let (mut out, mut failed) = (vec![], None);
         let segment = s.segment_reader(0);
         let index = segment.inverted_index(id)?;
-        for (i, text) in ids.iter().enumerate() {
-            match index.read_postings(&Term::from_field_text(id, text), IndexRecordOption::Basic) {
-                Ok(Some(p)) if p.doc() != TERMINATED => out.push(Found { id: i, doc: p.doc(), version: None }),
-                Ok(_) => {}
-                Err(e) => failed = Some(e),
+        let mut note = |i: usize, info: &TermInfo| match index.read_postings_from_terminfo(info, IndexRecordOption::Basic) {
+            Ok(p) if p.doc() != TERMINATED => out.push(Found { id: i, doc: p.doc(), version: None }),
+            Ok(_) => {}
+            Err(e) => failed = Some(e),
+        };
+        let mut missing = None;
+        if let (true, Some(first), Some(last)) = (ids.len() * LOOKUP_COST > segment.max_doc() as usize, ids.first(), ids.last()) {
+            // both are sorted, so one pass over the dictionary finds them all
+            let mut stored = index.terms().range().ge(first).le(last).into_stream()?;
+            let mut i = 0;
+            while i < ids.len() && stored.advance() {
+                while i < ids.len() && ids[i].as_bytes() < stored.key() {
+                    i += 1;
+                }
+                if i < ids.len() && ids[i].as_bytes() == stored.key() {
+                    note(i, stored.value());
+                }
             }
+        } else {
+            for (i, text) in ids.iter().enumerate() {
+                match index.get_term_info(&Term::from_field_text(id, text)) {
+                    Ok(info) => info.iter().for_each(|info| note(i, info)),
+                    Err(e) => missing = Some(e),
+                }
+            }
+        }
+        if let Some(e) = missing {
+            return Err(e.into());
         }
         if let Some(e) = failed {
             return Err(e.into());

@@ -186,10 +186,10 @@ apart count once, because a message can be delivered several times in a row. Aft
 indexed alone; after six it is set aside: indexing continues without it, its file is kept, and
 `GET /indexes/{index}` reports it. A bucket that can't be reached doesn't count as a try.
 
-**Cost of replacing documents.** Step 2 looks up every incoming `id` in every segment, so each run
-reads parts of all `id` dictionaries, four segments at a time. That is slow for many small batches into a large index.
-Two improvements are planned: a small filter that rules out most segments without reading their
-dictionary, and a setting to skip this step for indexes that only ever add documents.
+**Cost of replacing documents.** Step 2 looks for every incoming `id` in every segment, so each run
+reads parts of all `id` dictionaries, 16 segments at a time. The `id`s of the run and those of a dictionary are both sorted, so
+one pass over the dictionary finds them all. Only a run with few `id`s looks them up one by one. If this becomes too slow, a small
+filter per segment could rule out most of them without reading their dictionary (section 17).
 
 **Write rate.** Every accepted batch updates the same `counter` document. Firestore's guidance has
 long been about one sustained write per second to a single document (check the current figure), so
@@ -637,7 +637,7 @@ Now one handler indexes at a time (section 5). The same load up to 401 MB, on th
 
 Searches took 0.4 to 1.6 s at 401 MB. What limits indexing now is looking up every `id` in every segment (section 5):
 above 300 MB, about 8 batches of 1,000 documents took 15 s. The load was faster than that, so a batch waited up to
-about 2.5 minutes to become searchable. The filter planned in section 5 is the next step for large indexes.
+about 2.5 minutes to become searchable. Since 2026-12-31 a run finds all its `id`s in one pass per segment (section 17).
 
 **Step 5:** Tantivy and the model fit together in Cloudflare's local runtime, and search by meaning works locally
 (2026-12-29, section 12). Its results equal an exact comparison, with a fake model and with the real one, and crashes
@@ -696,8 +696,8 @@ That needs a fair test with real questions.
 
 ## 17. Large indexes
 
-Status: steps 1 and 2 work on AWS and Cloudflare since 2026-12-31 (Rondine 0.0.12), tried with 1 GB. Adding documents is too slow at
-that size, so step 3 comes next. Numbers marked "to measure" are starting guesses.
+Status: steps 1 and 2 work on AWS and Cloudflare since 2026-12-31 (Rondine 0.0.12), tried with 1 GB. Adding documents was too slow at
+that size. Step 3 fixes that in local measurements, and has to be tried on both clouds. Numbers marked "to measure" are starting guesses.
 
 The goal: an app keeps adding documents to one index, and Gheppio decides how to spread the work. Nobody chooses a number of
 shards, and an index that fits in one function works exactly as today.
@@ -761,8 +761,19 @@ that it's worth it, Rondine could later get a hint to send the same group to the
 
 ### Adding documents
 
-**Finding older versions** is what slows indexing down in large indexes: each run looks up every incoming `id` in every segment, four at a
-time. With several groups, helpers do it, one per group. The filter planned in section 5 then avoids most of these reads.
+**Finding older versions** slowed indexing down in large indexes, because each run looked up every incoming `id` on its own in every
+segment. Nearly all of that was computing time, about 10 µs per `id` and segment, not waiting for the bucket. Now a run finds them in one
+pass per segment. Measured on a laptop (2026-12-31), runs of 10,000 documents of 30 words, segments never merged:
+
+| Time of a run | One by one | One pass |
+|---|---|---|
+| Growing `id`s, 22 segments | 0.10 s | 0.05 s |
+| Random `id`s, 22 segments | 0.65 s | 0.07 s |
+| Replacing documents all over the index, 23 segments | 4.5 s (random `id`s 1.2 s) | 0.07 s (0.09 s) |
+
+An empty index takes 0.05 s. So helpers for this step and a filter per segment, both planned before, aren't needed at these sizes. What
+still grows with the index is reading the dictionaries: at least two requests per segment and run. If that gets too slow on a cloud, helpers come first,
+because they need no change to the files.
 
 Everything else stays: one indexer per index, conditional manifest replacement, the same clean-up and deletion. Merges may combine
 segments of different groups, and the result goes to the smallest one.
@@ -808,10 +819,9 @@ the function, on Cloudflare they include the way from a computer in Europe. Of 1
 - **A piece** took 0.3 to 0.4 s on AWS (the slowest 1.1 s) with 100 MB of memory. On Cloudflare it took 0.3 to 1 s, but only 25 ms of computing
   time: it waits for the bucket. So larger groups may do there, too (to measure).
 - **An AWS account with 10 functions** can't search a large index ten times at once: the searches take all functions, none is left
-  for their pieces, and most end with `503` after about 22 s. One group should therefore be searched by the request itself, and those whose
-  pieces don't start, too. Then every search gets on with its work.
+  for their pieces, and most end with `503` after about 22 s. Gheppio doesn't work around that, because accounts normally allow 1,000.
 - **Ten at once on Cloudflare** took 5 s in the median and up to 18 s. None failed.
-- **Adding documents** gets slower with the index, because each run looks up every `id` in every segment. On AWS single runs took up
+- **Adding documents** got slower with the index, because each run looked up every `id` in every segment (before step 3). On AWS single runs took up
   to 30 s. On Cloudflare they exceeded the 30 s of computing time from about 550 MB on, 11 times until 1 GB. The next try did the work, and no batch
   was set aside, but that isn't certain to go well in larger indexes.
 
@@ -865,8 +875,8 @@ an account should ask AWS for a higher limit or lower `GHEPPIO_FAN_OUT`. The REA
 | Step | Result | Status |
 |---|---|---|
 | 1 | Count and rank are separate, and groups are in the manifest | Done |
-| 2 | Helpers search the groups at the same time | Done. The request should still take over groups that nobody starts |
-| 3 | Helpers find older versions, and the filter per segment | Next |
+| 2 | Helpers search the groups at the same time | Done |
+| 3 | Older versions are found in one pass per segment | Done, to measure on both clouds |
 | 4 | Helpers remember footers and blocks | |
 | 5 | 1 GB on AWS and Cloudflare. Then set the sizes, the limit and the warning | First measurement done, to repeat after step 3 |
 

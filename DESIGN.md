@@ -697,7 +697,7 @@ That needs a fair test with real questions.
 ## 17. Large indexes
 
 Status: steps 1 and 2 work on AWS and Cloudflare since 2026-12-31 (Rondine 0.0.12), tried with 1 GB. Adding documents was too slow at
-that size. Step 3 fixes that in local measurements, and has to be tried on both clouds. Numbers marked "to measure" are starting guesses.
+that size, which step 3 fixed on both. Numbers marked "to measure" are starting guesses.
 
 The goal: an app keeps adding documents to one index, and Gheppio decides how to spread the work. Nobody chooses a number of
 shards, and an index that fits in one function works exactly as today.
@@ -771,9 +771,22 @@ pass per segment. Measured on a laptop (2026-12-31), runs of 10,000 documents of
 | Random `id`s, 22 segments | 0.65 s | 0.07 s |
 | Replacing documents all over the index, 23 segments | 4.5 s (random `id`s 1.2 s) | 0.07 s (0.09 s) |
 
-An empty index takes 0.05 s. So helpers for this step and a filter per segment, both planned before, aren't needed at these sizes. What
-still grows with the index is reading the dictionaries: at least two requests per segment and run. If that gets too slow on a cloud, helpers come first,
-because they need no change to the files.
+An empty index takes 0.05 s.
+
+**On both clouds up to 1 GB** (2026-12-31, about 880,000 documents, random `id`s), every batch arrived, none was set aside, and the 12 batches
+looked up at 550 MB and at 1 GB were complete:
+
+| | Before | One pass |
+|---|---|---|
+| AWS, slowest indexing run | 30 s | 7 s |
+| Cloudflare, most computing time of a run, of 30 s allowed | exceeded 11 times | 14 s, never exceeded in the runs seen |
+| 10,000 documents replaced all over the full index, until searchable | not measured | 38 s on AWS, 93 s on Cloudflare, of which sending took about 34 s |
+
+The log on Cloudflare has a gap of 26 minutes, at roughly 480 to 700 MB. A run there works on up to five groups of batches.
+
+What still grows on Cloudflare is waiting for the bucket: the longest run took 40 s in the small index and 134 s at 1 GB. Up to 21 batches waited
+at times. The dictionaries take at least two requests per segment and group of batches, and a Worker has 6 connections. Beyond 1 GB, helpers
+should therefore do this step on Cloudflare, one per group. They need no change to the files. A filter per segment would save fewer requests.
 
 Everything else stays: one indexer per index, conditional manifest replacement, the same clean-up and deletion. Merges may combine
 segments of different groups, and the result goes to the smallest one.
@@ -876,8 +889,8 @@ an account should ask AWS for a higher limit or lower `GHEPPIO_FAN_OUT`. The REA
 |---|---|---|
 | 1 | Count and rank are separate, and groups are in the manifest | Done |
 | 2 | Helpers search the groups at the same time | Done |
-| 3 | Older versions are found in one pass per segment | Done, to measure on both clouds |
+| 3 | Older versions are found in one pass per segment | Done |
 | 4 | Helpers remember footers and blocks | |
-| 5 | 1 GB on AWS and Cloudflare. Then set the sizes, the limit and the warning | First measurement done, to repeat after step 3 |
+| 5 | 1 GB on AWS and Cloudflare. Then set the sizes, the limit and the warning | Measured with 1 GB, before and after step 3. The limit and the warning are next |
 
 **Decide after step 5** whether anyone needs more than this.

@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/aaaristo/gheppio/compare/v0.0.5...v0.0.6) - 2026-12-31
+
+### Added
+
+- split large indexes automatically ([#15](https://github.com/aaaristo/gheppio/pull/15))
+
 ## [0.0.5](https://github.com/aaaristo/gheppio/compare/v0.0.4...v0.0.5) - 2026-12-30
 
 ### Added

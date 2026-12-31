@@ -696,8 +696,8 @@ That needs a fair test with real questions.
 
 ## 17. Large indexes
 
-Status: steps 1 and 2 work locally since 2026-12-31 (Rondine 0.0.12), not tried in a cloud yet. Numbers marked "to measure" are
-starting guesses.
+Status: steps 1 and 2 work on AWS and Cloudflare since 2026-12-31 (Rondine 0.0.12), tried with 1 GB. Adding documents is too slow at
+that size, so step 3 comes next. Numbers marked "to measure" are starting guesses.
 
 The goal: an app keeps adding documents to one index, and Gheppio decides how to spread the work. Nobody chooses a number of
 shards, and an index that fits in one function works exactly as today.
@@ -794,6 +794,27 @@ let answers: Vec<Result<GroupHits>> = ctx.fan_out(search_group, inputs).concurre
 A Worker that calls itself stays in the same memory and shares the 6 connections. Durable Objects had almost always memory of their
 own and didn't share the connections. Not measured: more than 16, several searches in the same object at once, and real searches.
 
+### Measured with 1 GB (2026-12-31)
+
+About 880,000 documents of 300 words, in 4 groups on AWS (512 MB of memory) and about 32 on Cloudflare. Words only. Times on AWS are those of
+the function, on Cloudflare they include the way from a computer in Europe. Of 12 batches looked up at each size, all were complete.
+
+| Median of a search, one at a time | AWS | Cloudflare |
+|---|---|---|
+| 100 MB | 0.3 s | 1.7 s |
+| 400 MB | 0.8 s | 2 to 5 s |
+| 1 GB | 1.1 s | 3 s, single ones up to 12 s |
+
+- **A piece** took 0.3 to 0.4 s on AWS (the slowest 1.1 s) with 100 MB of memory. On Cloudflare it took 0.3 to 1 s, but only 25 ms of computing
+  time: it waits for the bucket. So larger groups may do there, too (to measure).
+- **An AWS account with 10 functions** can't search a large index ten times at once: the searches take all functions, none is left
+  for their pieces, and most end with `503` after about 22 s. One group should therefore be searched by the request itself, and those whose
+  pieces don't start, too. Then every search gets on with its work.
+- **Ten at once on Cloudflare** took 5 s in the median and up to 18 s. None failed.
+- **Adding documents** gets slower with the index, because each run looks up every `id` in every segment. On AWS single runs took up
+  to 30 s. On Cloudflare they exceeded the 30 s of computing time from about 550 MB on, 11 times until 1 GB. The next try did the work, and no batch
+  was set aside, but that isn't certain to go well in larger indexes.
+
 ### What a search costs
 
 It grows with the index, because every segment is asked. If a segment takes about 10 storage requests (to measure) and has
@@ -843,10 +864,10 @@ an account should ask AWS for a higher limit or lower `GHEPPIO_FAN_OUT`. The REA
 
 | Step | Result | Status |
 |---|---|---|
-| 1 | Count and rank are separate, and groups are in the manifest | Done, tested locally |
-| 2 | Helpers search the groups at the same time | Done, tested locally |
-| 3 | Helpers find older versions, and the filter per segment | |
+| 1 | Count and rank are separate, and groups are in the manifest | Done |
+| 2 | Helpers search the groups at the same time | Done. The request should still take over groups that nobody starts |
+| 3 | Helpers find older versions, and the filter per segment | Next |
 | 4 | Helpers remember footers and blocks | |
-| 5 | 1 GB on AWS and Cloudflare. Then set the sizes, the limit and the warning | |
+| 5 | 1 GB on AWS and Cloudflare. Then set the sizes, the limit and the warning | First measurement done, to repeat after step 3 |
 
 **Decide after step 5** whether anyone needs more than this.

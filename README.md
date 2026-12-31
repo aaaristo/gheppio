@@ -79,7 +79,7 @@ by `rondine up`, change how:
 | `GHEPPIO_FAN_OUT` | Groups that one search works on at the same time, 1 to 32 | 32 |
 
 A new AWS account may only run 10 functions at once, which covers everything in it. Searches in large indexes still work, but
-take longer or end with `503`. Ask AWS for more "Concurrent executions" of Lambda under Service Quotas, or lower `GHEPPIO_FAN_OUT`.
+take longer, and several at once can end with `503`. Ask AWS for more "Concurrent executions" of Lambda under Service Quotas, or lower `GHEPPIO_FAN_OUT`.
 
 An app that calls Gheppio runs in the same account and region, and says where to find it in its own
 deploy crate: `Env::new().callee("gheppio", callee("aws", "aws"))`.

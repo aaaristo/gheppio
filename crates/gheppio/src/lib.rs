@@ -6,7 +6,7 @@
 
 // - `engine` turns documents into segments and searches them. It does no input or output.
 // - The other modules connect it to tables, buckets, queues and HTTP through Rondine. No code
-//   here names or detects a cloud.
+//   here detects a cloud. Only a default setting in `app` names one.
 
 mod api;
 mod embedder;
@@ -21,6 +21,7 @@ mod versions;
 #[cfg(test)]
 mod tests;
 
+use rondine::app::Cloud;
 use rondine::prelude::*;
 
 /// The app, for a deploy crate.
@@ -33,6 +34,8 @@ pub fn app() -> App {
         .tables(tables![model::Record])
         .bucket::<model::Files>()
         .var_or(groups::GROUP_MB, "300")
+        // a Worker has less memory and computing time than the functions of other clouds
+        .var_on(Cloud::Cloudflare, groups::GROUP_MB, "32")
         .var_or(groups::FAN_OUT, "32")
         .piece(searching::count_group)
         .piece(searching::search_group)

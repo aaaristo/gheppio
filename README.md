@@ -12,8 +12,8 @@ search library in Rust inspired by Apache Lucene, builds and searches the index.
 
 **Status: early.** Create an index, add, replace and delete documents, and search them. It works locally and
 was tested on AWS, where searches took 0.1 to 0.4 s in an index of 100 MB, and 0.4 to 1.6 s in one of 400 MB. On
-Cloudflare they took 0.3 to 0.8 s in an index of 16 MB, but 0.8 to 7 s in one of 100 MB. Azure and Google Cloud
-haven't been tried yet.
+Cloudflare they took 0.3 to 0.8 s in an index of 16 MB, but 0.8 to 7 s in one of 100 MB. On Azure
+a search took about 0.2 s in an index of 100 MB, measured over the internet. On Google Cloud only a small test has run so far.
 
 **Search by meaning** finds documents without a word in common with the query, in about 100 languages. The model
 runs inside Gheppio, so no other service sees your texts. On AWS, such a search took about 0.2 s in a small index.
@@ -58,7 +58,7 @@ let found: serde_json::Value =
 
 ## Deploying
 
-Tried on AWS and Cloudflare. In a clone of this repository, you need Docker and Rondine's command
+Tried on all four clouds. In a clone of this repository, you need Rust from `rustup` and Rondine's command
 (`cargo install rondine-cli --locked`). Your account stays out of the source:
 
 ```sh
@@ -67,8 +67,13 @@ rondine preview aws   # shows what would be created, changes nothing
 rondine up aws        # asks, then creates it
 ```
 
-For Cloudflare, set `GHEPPIO_CLOUDFLARE_ACCOUNT` and use `cloudflare` instead of `aws`. It needs Cloudflare's
-paid plan and no Docker.
+For another cloud, use its name instead of `aws`, and set:
+
+| | |
+|---|---|
+| `cloudflare` | `GHEPPIO_CLOUDFLARE_ACCOUNT`. Needs Cloudflare's paid plan |
+| `azure` | `GHEPPIO_AZURE_TENANT`, `GHEPPIO_AZURE_SUBSCRIPTION` and `GHEPPIO_AZURE_REGION` |
+| `gcp` | `GHEPPIO_GCP_PROJECT` and `GHEPPIO_GCP_REGION`. Best in the region of the project's Firestore database, if it has one |
 
 A large index is searched in groups, each by a function run of its own at the same time. Two settings, taken from the environment
 by `rondine up`, change how:
@@ -84,15 +89,17 @@ take longer, and several at once can end with `503`. Ask AWS for more "Concurren
 An app that calls Gheppio runs in the same account and region, and says where to find it in its own
 deploy crate: `Env::new().callee("gheppio", callee("aws", "aws"))`.
 
-To deploy it from your own project instead, add a small app crate next to your deploy crate, because
-Rondine deploys apps of the project it runs in. It depends on `gheppio` and `rondine`, and its `lib.rs` is one line:
+To deploy it from your own project instead, next to your other apps, run `cargo add gheppio` in your deploy crate. The project has
+to use the same version of Rondine as Gheppio, 0.0.18 or later:
 
 ```rust
-pub use gheppio::app;
+Project::new().app(shop::app()).app(gheppio::app().private())
 ```
 
-Pass its `app()` to `rondine_deploy::run`, and use `Env::new().private()` for every cloud. On Cloudflare, also set
-`.var("GHEPPIO_GROUP_MB", "32")` on the target.
+`private()` matters: Gheppio doesn't check who is calling.
+
+On Azure and Google Cloud, requests share the memory of an instance, and one search can read up to 64 MB of an index. Give the
+target `.memory_mb(2048).requests_per_instance(16)`, as this repository does.
 
 ## Development
 

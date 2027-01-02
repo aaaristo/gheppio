@@ -246,6 +246,18 @@ async fn wrong_settings_are_named() {
     assert_eq!((crate::groups::target(rt.ctx()).unwrap(), crate::groups::fan_out(rt.ctx()).unwrap()), (300.0 * 1024.0 * 1024.0, 32));
 }
 
+/// Whoever deploys Gheppio from another project gets these without setting anything.
+#[test]
+fn groups_are_smaller_on_cloudflare() {
+    use rondine::app::Cloud;
+    let m = crate::app().manifest();
+    let default = |name, cloud| m.vars.iter().find(|v| v.name == name).unwrap().default_on(Some(cloud));
+    for cloud in Cloud::ALL {
+        let mb = if cloud == Cloud::Cloudflare { "32" } else { "300" };
+        assert_eq!((default(GROUP_MB, cloud), default(FAN_OUT, cloud)), (Some(mb), Some("32")), "{}", cloud.name());
+    }
+}
+
 /// Segments come, are merged and go, first until the index is large and then until it is empty.
 #[test]
 fn groups_stay_balanced_and_few_segments_move() {

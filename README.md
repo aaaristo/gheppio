@@ -12,8 +12,9 @@ search library in Rust inspired by Apache Lucene, builds and searches the index.
 
 **Status: early.** Create an index, add, replace and delete documents, and search them. It works locally and
 was tested on AWS, where searches took 0.1 to 0.4 s in an index of 100 MB, and 0.4 to 1.6 s in one of 400 MB. On
-Cloudflare they took 0.3 to 0.8 s in an index of 16 MB, but 0.8 to 7 s in one of 100 MB. On Azure
-a search took about 0.2 s in an index of 100 MB, measured over the internet. On Google Cloud only a small test has run so far.
+Cloudflare they took 0.3 to 0.8 s in an index of 16 MB, but 0.8 to 7 s in one of 100 MB. On Google Cloud
+they took 0.3 to 0.5 s in an index of 100 MB, and 0.7 to 1.8 s in one of 400 MB, measured over the internet. **On Azure, only indexes up to about 300 MB
+can be searched so far:** an error in Rondine 0.0.18 stops the parallel search that larger ones need. Up to there, a search took 0.2 to 0.3 s.
 
 **Search by meaning** finds documents without a word in common with the query, in about 100 languages. The model
 runs inside Gheppio, so no other service sees your texts. On AWS, such a search took about 0.2 s in a small index.

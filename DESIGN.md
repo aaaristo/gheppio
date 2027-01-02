@@ -112,7 +112,7 @@ it can be atomic.
 `{id}` is what an index gets when it is created, so that two indexes with the same name share nothing but the manifest row
 (section 7).
 
-**The manifest is one document** because Rondine batches are limited to 25 operations and documents to
+**The manifest is one document** because Rondine batches are limited to 100 operations and documents to
 400 KB. Replacing one document is always atomic, however many segments change, and a search needs
 only one table read to get a consistent view. Each segment's entry includes
 the size of its file and footer. At about 200 bytes per segment, it has room for far
@@ -723,8 +723,8 @@ The second way is only better at adding documents. It becomes necessary when one
 - Each segment's entry in the manifest gets a `group` number. Every manifest replacement puts new segments into the smallest group,
   adds a group when the average exceeds the target size, and gives one up when the others would be less than three quarters full
   with its segments. Otherwise at most 4 segments change groups at a time, so that what helpers have in memory stays useful.
-- **The target size** is a setting of the deployment, `GHEPPIO_GROUP_MB`, because clouds differ. The code still doesn't know
-  which cloud it runs on. A group is also full at 50,000 vectors (20 MB).
+- **The target size** is a setting of the deployment, `GHEPPIO_GROUP_MB`, because clouds differ. The app declares
+  a default for each (`var_on`), and a deployment can set another value. The code that runs still doesn't know which cloud it is on. A group is also full at 50,000 vectors (20 MB).
 
 | | Group | 32 groups | Why |
 |---|---|---|---|
@@ -837,6 +837,12 @@ the function, on Cloudflare they include the way from a computer in Europe. Of 1
 - **Adding documents** got slower with the index, because each run looked up every `id` in every segment (before step 3). On AWS single runs took up
   to 30 s. On Cloudflare they exceeded the 30 s of computing time from about 550 MB on, 11 times until 1 GB. The next try did the work, and no batch
   was set aside, but that isn't certain to go well in larger indexes.
+
+**First runs on Azure and Google Cloud (2027-01-02),** with 2,048 MB and at most 16 requests per instance, because requests share the
+memory there. A small index gave the same results as on AWS and Cloudflare: words, filter, meaning, `both`, replacing, deleting. On Azure
+(Sweden Central), one search at a time took 0.21 s in an index of 102 MB (95%: 0.28 s), and ten at a time 0.97 s (95%: 1.5 s), from a
+computer in Europe. All 12 batches looked up were complete. Still to measure: larger indexes, with several groups, on both, and any timing on Google Cloud. The
+connection of the computer that sent the documents was too slow for that.
 
 ### What a search costs
 

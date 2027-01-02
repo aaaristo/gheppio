@@ -841,8 +841,18 @@ the function, on Cloudflare they include the way from a computer in Europe. Of 1
 **First runs on Azure and Google Cloud (2027-01-02),** with 2,048 MB and at most 16 requests per instance, because requests share the
 memory there. A small index gave the same results as on AWS and Cloudflare: words, filter, meaning, `both`, replacing, deleting. On Azure
 (Sweden Central), one search at a time took 0.21 s in an index of 102 MB (95%: 0.28 s), and ten at a time 0.97 s (95%: 1.5 s), from a
-computer in Europe. All 12 batches looked up were complete. Still to measure: larger indexes, with several groups, on both, and any timing on Google Cloud. The
-connection of the computer that sent the documents was too slow for that.
+computer in Europe. All 12 batches looked up were complete.
+
+| One search at a time, over the internet | 95% | Ten at a time | 95% |
+|---|---|---|---|
+| Azure, 189 MB: 0.25 s | 0.33 s | 1.5 s | 2.3 s |
+| Google Cloud, 103 MB: 0.33 s | 0.42 s | 0.59 s | 1.5 s |
+| Google Cloud, 404 MB: 1.4 s | 1.8 s | 2.3 s | 6.2 s |
+
+- **Google Cloud** took 300 MB of documents in about 90 s. No request failed, and 12 batches looked up at each size were complete. Memory isn't the limit: 99% of the time an
+  instance used at most 7% of its 2,048 MB. Probably computing time is, because pieces share the processor of an instance. Fewer requests per instance may help (to measure).
+- **On Azure every search over several groups fails** with `503` in Rondine 0.0.18. Azure sends the pieces to the function for all paths, which asks for a key
+  in a private app, and answers `401`. Reported to Rondine. Indexing isn't affected.
 
 ### What a search costs
 

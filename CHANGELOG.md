@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/aaaristo/gheppio/compare/v0.0.6...v0.0.7) - 2027-01-02
+
+### Added
+
+- run on Azure and Google Cloud. Tested with small indexes, on Azure also with 100 MB ([#17](https://github.com/aaaristo/gheppio/pull/17))
+- the right size of search groups on Cloudflare by default: `GHEPPIO_GROUP_MB` no longer has to be set in your own project ([#17](https://github.com/aaaristo/gheppio/pull/17))
+
+### Changed
+
+- **breaking:** needs Rondine 0.0.18, also in the project that deploys Gheppio. Such a project now adds it with `cargo add gheppio`, without a crate in between ([#17](https://github.com/aaaristo/gheppio/pull/17))
+
 ## [0.0.6](https://github.com/aaaristo/gheppio/compare/v0.0.5...v0.0.6) - 2026-12-31
 
 ### Added

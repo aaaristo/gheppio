@@ -4,7 +4,7 @@ members = ["crates/gheppio", "crates/gheppio-deploy", "crates/gheppio-embed"]
 exclude = ["experiments"]
 
 [workspace.package]
-version = "0.0.6"
+version = "0.0.7"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aaaristo/gheppio"
@@ -13,7 +13,7 @@ rust-version = "1.94.1"
 
 [workspace.dependencies]
 gheppio = { path = "crates/gheppio" }
-gheppio-embed = { path = "crates/gheppio-embed", version = "0.0.6" }
+gheppio-embed = { path = "crates/gheppio-embed", version = "0.0.7" }
 futures = { version = "0.3", default-features = false, features = ["std"] }
 rondine = "0.0.18"
 rondine-deploy = "0.0.18"

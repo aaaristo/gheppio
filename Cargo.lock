@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "gheppio"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "futures",
  "getrandom 0.3.4",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "gheppio-deploy"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "gheppio",
  "rondine-deploy",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "gheppio-embed"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "serde_json",
  "unicode-segmentation",

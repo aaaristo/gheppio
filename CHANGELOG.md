@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/aaaristo/gheppio/compare/v0.0.6...v0.0.7) - 2027-01-02
+
+### Added
+
+- run on Azure and Google Cloud, with defaults for each cloud ([#17](https://github.com/aaaristo/gheppio/pull/17))
+
 ## [0.0.6](https://github.com/aaaristo/gheppio/compare/v0.0.5...v0.0.6) - 2026-12-31
 
 ### Added
